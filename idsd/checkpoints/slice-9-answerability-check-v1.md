@@ -44,7 +44,6 @@
   `502 {"detail":"上游不可用（ConnectError）: All connection attempts failed"}`。
 
 ### 环境阻塞（不是实现缺陷）
-
 `http://100.93.77.107:9001`（Tailscale → GPUStack，qwen3.8-27b）此刻**端口不通**：
 
 - `tailscale ping` 有 pong（节点在，走 DERP(tok) 中继，无直连）；
@@ -52,6 +51,18 @@
 
 影响面：所有要 LLM 抽取关键词的检索类考卷（`s7-memory-search-*`、`f1`、以及 S9 的两条 E3'）。
 **`check_answerable` 本身不受影响**——这恰好反向证明了 S9 的前提：判断「能不能答」不必先花钱调模型。
+
+## 附属修正（CI #31 红）：lightrag-hku 1.5.8 闸门
+
+同一批提交 `2b2e4f7` 在 CI 上 py3.12 红、py3.10 绿。查日志后定因：**同一条 pin 两边解析到
+不同版本**——`lightrag-hku 1.5.8`（2026-11-23 发布）声明 `requires_python >=3.11`，
+所以 py3.10 退回 1.5.7，py3.12 拿到 1.5.8。总共 18 条连锁红，头一条是
+`tests/test_rag_guard.py::test_single_instance_reads_its_own_chunks`（`VectorStorageEmptyError`），
+其后全部是 `SharedNamespaceBackingConflictError`（首条失败后 namespace 没释放）。
+
+处置：`pyproject.toml` 钉 `lightrag-hku[api]>=1.5.6,<1.5.8`（`f11c5b9`，CI #32 双绿），
+适配另开票（backlog 26，含夹具要补 mock 向量、测试要 `finally` 释放 namespace、
+`reset_rag` 要不要把新异常翻成 degraded）。
 
 ## 诚实交代（缺口 / 风险）
 
