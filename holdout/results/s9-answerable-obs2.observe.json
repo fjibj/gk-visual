@@ -1,0 +1,87 @@
+{
+  "version": "s9-answerable-obs2",
+  "mode": "OBSERVE",
+  "observe": true,
+  "total": 3,
+  "passed": 1,
+  "failed": 0,
+  "would_fail": 2,
+  "manual": 0,
+  "baseline": null,
+  "affected": null,
+  "scenarios": [
+    {
+      "name": "s9-answerable-yes",
+      "category": "success",
+      "status": "WOULD_FAIL",
+      "checks": [
+        {
+          "name": "问库里的实体：判定为能答，锚点就是被点名的实体",
+          "pass": true,
+          "detail": "POST /api/_test/check_answerable → 200"
+        },
+        {
+          "name": "说能答 ⟹ memory.search 真给得出内容（核心等价关系）",
+          "pass": false,
+          "detail": "status: expected 200, got 502; body={\"detail\":\"上游不可用（ConnectError）: All connection attempts failed\"}"
+        }
+      ]
+    },
+    {
+      "name": "s9-answerable-no-blank",
+      "category": "failure",
+      "status": "WOULD_FAIL",
+      "checks": [
+        {
+          "name": "问库里没有的东西：判定为答不了",
+          "pass": true,
+          "detail": "POST /api/_test/check_answerable → 200"
+        },
+        {
+          "name": "说答不了 ⟺ memory.search 交白卷（同一份判据）",
+          "pass": false,
+          "detail": "status: expected 200, got 502; body={\"detail\":\"上游不可用（ConnectError）: All connection attempts failed\"}"
+        }
+      ]
+    },
+    {
+      "name": "s9-answerable-input-guards",
+      "category": "boundary",
+      "status": "PASS",
+      "checks": [
+        {
+          "name": "空问题：明确拒绝，不当成「答不了」",
+          "pass": true,
+          "detail": "POST /api/_test/check_answerable → 400"
+        },
+        {
+          "name": "纯空白问题同样拒绝",
+          "pass": true,
+          "detail": "POST /api/_test/check_answerable → 400"
+        },
+        {
+          "name": "top_k=1：只剪候选条数，不改结论",
+          "pass": true,
+          "detail": "POST /api/_test/check_answerable → 200"
+        },
+        {
+          "name": "top_k=5：候选变多，结论仍不变",
+          "pass": true,
+          "detail": "POST /api/_test/check_answerable → 200"
+        },
+        {
+          "name": "长实体名整体命中，不会被切碎成两个锚点",
+          "pass": true,
+          "detail": "POST /api/_test/check_answerable → 200"
+        }
+      ]
+    }
+  ],
+  "properties": [],
+  "timestamp": 1796301183,
+  "property_summary": {
+    "total": 0,
+    "passed": 0,
+    "failed": 0
+  }
+}

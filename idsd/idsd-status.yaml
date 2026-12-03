@@ -4,7 +4,7 @@
 workflow:
   type: planned-build
   project: graph-knowledge-base
-  current_slice: slice-8-document-ingestion-enhancement
+  current_slice: slice-9-answerability-check
   status: in_progress
 
 slices:
@@ -43,46 +43,52 @@ slices:
     note: 2026-09-04 实现：上传端点复用 LightRAG legacy 解析层（extract_text，零自研解析器）；pytest 67 passed；holdout slice-8-v1 7/7。URL 抓取按拍板后置。
     depends_on: [slice-6-document-lifecycle]
 
+  - id: slice-9-answerability-check
+    name: 可答性判断（check_answerable：只读、零 LLM、可复算）
+    status: in_progress
+    note: 2026-12-03 实现 + 8 条 pytest 全通；holdout `s9-*` 9 个 check 中 7 绿，两条 E3'（与 memory.search 同结论）因 LLM 上游不可用未验（ConnectError）。见 idsd/checkpoints/slice-9-answerability-check-v1.md
+    depends_on: [slice-1-doc-to-graph, slice-3-retrieval-transparency]
+
 steps:
   - id: 1
     name: 编写 Intent
     status: completed
-    artifact: idsd/intents/slice-8-document-ingestion-enhancement/intent.md
-    note: 2026-08-17 立项
+    artifact: idsd/intents/slice-9-answerability-check/intent.md
+    note: 2026-12-03 立项（来源：四篇外部拆解分诊，NVIDIA auto-ontology 借件）
   - id: 2
     name: 编写 Expectations
     status: completed
-    artifact: idsd/intents/slice-8-document-ingestion-enhancement/expectations.md
-    note: 2026-08-17 立项
+    artifact: idsd/intents/slice-9-answerability-check/expectations.md
+    note: E1–E7，成功判据：说能答 ⟺ memory.search 的 answer_context 非空
   - id: 3
     name: 组装 Context
     status: completed
-    note: 未单独组装 context-bundle——选型所需的全部上下文（LightRAG 自带解析层实测、依赖缺口）已记录于 idsd/backlog.md 条目 13/14（2026-08-30），代替 context 组装
+    note: 未单独组装 context-bundle——判据选型（复用 query._literal_names，不新增相似度闸门）的根据写在 intent 与 2026-08-30 检索编码笔记里
   - id: 4
     name: 规划实现路径
     status: completed
-    note: 未单独产出 feature-list——实现路径 = intent 优先序（文件格式主体、URL 后置）+ backlog 条目 13 选型；改动面：server 上传端点 + 前端文件选择 + tests/test_upload.py + holdout slice-8
+    note: 改动面：memory_api.check_answerable/node_names/_score_of + mcp_server 注册工具 + testing 端点 + tests/test_mcp.py + holdout s9-*
   - id: 5
     name: 逐切片构建
     status: completed
-    note: 2026-09-04 POST /api/documents/upload（extract_text + S6 upsert_document）+ 前端文件上传 + 大小上限/白名单/空文本拒绝；依赖声明补 python-multipart 等
+    note: 2026-12-03 check_answerable 落地；MCP 工具数 4→5；端点 /api/_test/check_answerable（GKB_TEST_MODE 才挂载）；pytest 209→217 passed
   - id: 6
     name: 运行 Holdout 评估
-    status: completed
-    note: slice-8-v1 判卷 7/7 通过（4成功/1失败/2边界）；真实 LLM + bge-m3
+    status: in_progress
+    note: s9-answerable-obs2（--slice=s9）9 个 check 7 绿 / 2 红；红的都是与 memory.search 对比的两条（E3'），原因是 GPUStack 9001 端口不通，非实现缺陷；上游恢复后补跑 --slice=s9 与全量 observe
   - id: 7
     name: 记录检查点
     status: completed
-    artifact: idsd/checkpoints/slice-8-document-ingestion-enhancement-v1.md
+    artifact: idsd/checkpoints/slice-9-answerability-check-v1.md
   - id: 8
     name: 用户验收
     status: pending
-    note: 待用户浏览器实测（上传 docx/xlsx/pdf + 解析失败案例）
+    note: 待用户确认是否让 agent 面正式启用 memory.check_answerable（当前已注册，未写入调用约定）
 
 summary:
   total_steps: 8
-  completed: 7
-  in_progress: 0
+  completed: 6
+  in_progress: 1
   pending: 1
   failed: 0
 
@@ -92,7 +98,7 @@ harness:
   source: fjibj/fangjin-skills-factory → idsd-harness
   judge: holdout/evaluate.ts
   legacy_judge: holdout/evaluate.py（S1–S8 历史判据，保留不动）
-  scenarios: 14（12 自动 + 1 失败面 + 1 人工）
+  scenarios: 17（14→17：S9 新增 s9-answerable-yes / -no-blank / -input-guards）
   properties: 3（PROP-01 确定性 / PROP-02 预算守恒 / PROP-03 证据闭合）
   invariants: 6（idsd/invariants.json）
   fixtures: kb-small（9 实体 / 12 关系 / 2 文档 / 4 块，由 scripts/make_holdout_fixtures.py 生成）
@@ -100,6 +106,14 @@ harness:
     maturity: observe-only
     waived: false
     note: >
-      2026-11-21：骨架跑通，observe 10/13 绿 + 1 人工；剩下 3 条全部是 502 上游不可用
-      （火山 CodingPlan 订阅过期，与实现无关）。property、--stamp 待模型恢复后跑；
-      在那之前不得当作放行依据。reset 隔离已单独验证（scripts/verify_holdout_reset.py PASS）。
+      2026-11-22：换掉火山 CodingPlan（订阅停用），LLM 改走 Tailscale 内网 GPUStack
+      （http://100.93.77.107:9001，Anthropic 协议，qwen3.8-27b）。全量 observe
+      `gpu-obs-full`：14 场景 12 通过 / 1 WOULD_FAIL / 1 人工（92.3%），3 条 property 全过。
+      唯一红的 f1-no-hit-no-fabricate 已按实现问题修掉（当日）：兜底召回不再提拔成锚点，
+      没有图内实体就空注入 + 把候选放进 trace.recall_only；vdb_error 仍按故障降级原样交出。
+      单跑 f1 复核 `f1-fix-obs`：2/2 绿 + property 3/3。全量复核 `f1-fix-full`（2026-11-22）：
+      14 场景 13 通过 / 0 WOULD_FAIL / 1 人工（100%），property 3/3——修复无连带影响。
+      未尽事项：`s7-visual-highlight-manual` 仍需人眼看高亮（一直挂着）；切 enforce 与 --stamp 待用户发话。
+      2026-12-03：GPUStack 9001 端口不通（tailscale 节点在线，走 DERP 中继无直连），
+      所有需 LLM 抽关键词的检索类考卷回 502（ConnectError）。S9 的两条 E3' 因此未验
+      （check_answerable 本身零 LLM，不受影响）。上游恢复后需补跑 --slice=s9 与全量 observe。

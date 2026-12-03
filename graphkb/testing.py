@@ -109,6 +109,11 @@ class SearchBody(BaseModel):
     mode: str = "agent"
 
 
+class AnswerableBody(BaseModel):
+    question: str
+    top_k: int | None = None
+
+
 # ---- 路由 ----
 
 
@@ -188,6 +193,22 @@ def build_test_router() -> APIRouter:
             "mode": out.get("mode"),
             "answer_context": out.get("answer_context"),
         }
+
+    @router.post("/check_answerable")
+    async def check_answerable(request: Request, body: AnswerableBody):
+        """直接调 `MemoryTools.check_answerable`（MCP 的同一函数）。
+
+        零 LLM：包里只有字面实体匹配 + 一次 embedding 召回，所以不需要 502 分诊——
+        真出问题那是 embedding 挂了，与检索类场景不同。
+        """
+        question = (body.question or "").strip()
+        if not question:
+            raise HTTPException(status_code=400, detail="question 不能为空")
+        tools = MemoryTools(request.app.state.cfg, request.app.state.rag)
+        try:
+            return await tools.check_answerable(query_text=question, top_k=body.top_k)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.get("/state")
     async def state(request: Request):

@@ -707,13 +707,23 @@ def test_m2_budget_truncated_is_overflow_not_drop():
 
 
 def test_m2_no_anchor_falls_back_honestly():
-    """离题文本：问题里没有字面实体名 → 锚点靠向量兜底或干脆不分层，两种都要说出来。"""
+    """离题文本：问题里没有字面实体名 → 交白卷，但把「本来会召回谁」报出来。
+
+    2026-11-22 收紧：以前向量兜底会把 top1 提拔成锚点并注入，后果是问「火星殖民地
+    氧气批发价」也能拿到一段实的仓储调度说明（f1 考卷）。现在回退只报告不注入。
+    """
     graph = _graph()
     rag = _AnswerRag(_case("h1_plan"), graph, _chunks(), answer="")
     res = _search(rag, task="今天天气不错，把桌面上的文件归档一下", mode="human")
     assert res["trace"]["anchor_mode"] in {"vector_fallback", "none"}
     assert res["degraded"] is True
     assert res["reason"] in {"vector_fallback", "no_anchor"}
+    # 空注入：问题里没有图内实体，就没有可注入的东西
+    assert res["answer_context"] == ""
+    assert res["trace"]["anchors"] == [] and res["trace"]["cited"] == []
+    # 但线索不能丢：向量本来会召回谁，写在 recall_only 里给调用方分诊
+    if res["reason"] == "vector_fallback":
+        assert res["trace"]["recall_only"], "回退就应当报出候选，不能连线索一起咽下去"
     assert res["warnings"]
 
 

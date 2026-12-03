@@ -255,3 +255,13 @@
 - **处置**：`scripts/make_holdout_fixtures.py` 补齐这四张表 + `chunks_list`，夹具重建后两条场景转绿。
 - **判据**：以后改夹具，先跑 `scripts/verify_holdout_reset.py`（重置隔离）再跑 observe；
   两条「夹具越薄越绿」的假象都是这么抓到的。
+
+## 25. 外部拆解分诊（2026-12-03）：四篇新文档 → 改进清单
+
+- **状态**：已分诊，切片排队见 `idsd/notes/external-docs-triage-20261203.md`。
+- **来源**：my-git 里 11-24 ~ 12-02 新增的四篇（RAG×本体第三路召回 / AgentMesh / MemoraX Code /
+  NVIDIA auto-ontology V2）。
+- **采纳**（按顺序）：S9 `check_answerable`、S11 触发器决策日志、S12 写入治理三条 + 四类边界、
+  S10 别名护栏、S13 凭证衰减。
+- **规则预算提醒**：S10 与 S12 各占一族，**不能同周期做**；S9/S11 不加规则（+0）。
+- **不采纳**：三路召回 + RRF、可学习召回、12 张表语义层、接入 Agent Mesh、现在对齐 Ossie 词汇。

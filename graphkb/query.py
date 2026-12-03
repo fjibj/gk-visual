@@ -226,7 +226,7 @@ async def _hit_trace(
         trace["hit_layers"] = _layers_shell(mode, unmatched, budget=b)
         return trace
 
-    # 分数：只用来（a）问题里没有字面实体名时兜底选锚点，（b）给候选排序和展示
+    # 分数：只用来给 recall_only 排序和展示，**不参与去留与分层**（它只懂话题相似）
     score_by_name: dict[str, float | None] = {}
     try:
         results = await rag.entities_vdb.query(query_text, top_k=b.hit_top_k)
@@ -241,18 +241,29 @@ async def _hit_trace(
     anchors = q_names
     cited = [n for n in _literal_names(evidence_text, pool) if n not in anchors]
     anchor_mode = "literal"
+    # 兜底召回**不是**锚点。向量库 embed 的是「名字 + 描述」，它只懂话题相似，
+    # 不懂「问的是不是它」。把它提拔成锚点，就会把无关的东西当证据塞进注入：
+    # 2026-11-22 的 f1 考卷抓到的就是这件事——问「火星殖民地的氧气批发价」，字面锚点
+    # 为空，回退把「成都」提成锚点，于是往 agent 手里塞了 88 个字符的仓储调度说明。
+    #
+    # 所以回退只记录「本来会召回谁」（recall_only，供人分诊：是图里真没东西，还是检索坏了），
+    # 绝不注入。一句话：能注入的必须能落到图上，猜到的只报告、不发言。
+    # 这也是「一题 = 若干连通簇」的推论——问题里没有图内实体，就是 0 个簇。
+    fallback_candidates = sorted(
+        ((n, s) for n, s in score_by_name.items() if s is not None and n in pool_set),
+        key=lambda x: x[1],
+        reverse=True,
+    )
     if not anchors:
-        # 兜底锥点也只能从检索到的上下文里选：高亮集不得跑到上下文之外
-        scored = [(n, s) for n, s in score_by_name.items() if s is not None and n in pool_set]
-        if scored:
-            anchors = [max(scored, key=lambda x: x[1])[0]]
-            anchor_mode = "vector_fallback"
-        else:
-            anchor_mode = "none"
+        anchor_mode = "vector_fallback" if fallback_candidates else "none"
 
-    if anchor_mode == "none" and not cited:
-        # 问题问不到、答案引不到：没有可比对的锚点，不假装分层——把上下文原样交出去
-        return _degrade("no_anchor")
+    if not anchors and not cited:
+        # 问题问不到、答案也引不到：交白卷，并说清是「图里没有」还是「只够猜」
+        trace = _degrade(anchor_mode if anchor_mode != "none" else "no_anchor")
+        trace["hit_layers"]["recall_only"] = [
+            {"name": n, "score": s} for n, s in fallback_candidates
+        ]
+        return trace
 
     # 邻接表优先用全图（上下文子图可能缺中间边），拿不到图就退回上下文里的边
     rel_by_key: dict[frozenset, dict] = {}

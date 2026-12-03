@@ -49,6 +49,10 @@ class LLMConfig:
     api_key: str = ""
     max_tokens: int = 8192
     disable_thinking: bool = False
+    # 仅 ollama 用：上下文窗口与单次请求超时。默认值针对「本地 CPU 跑 7B」。
+    # 窗口默认 8192 不是拍脑袋：LightRAG 的实体抽取 prompt 装得下它才不被静默截断。
+    num_ctx: int = 8192
+    timeout_s: float = 1800.0
 
 
 @dataclass
@@ -106,6 +110,8 @@ def load_config() -> Config:
             api_key=_env("GKB_LLM_API_KEY", ""),
             max_tokens=int(_env("GKB_LLM_MAX_TOKENS", "8192")),
             disable_thinking=_bool(_env("GKB_LLM_DISABLE_THINKING", "false")),
+            num_ctx=int(_env("GKB_LLM_NUM_CTX", "8192")),
+            timeout_s=float(_env("GKB_LLM_TIMEOUT_S", "1800")),
         ),
         embedding=EmbeddingConfig(
             provider=_env("GKB_EMBEDDING_PROVIDER", "ollama"),

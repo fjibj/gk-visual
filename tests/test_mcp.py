@@ -850,13 +850,114 @@ def test_chunks_kept_when_provenance_is_unavailable():
     assert all(c["linked"] is None for c in out["hits"]["chunks"])
 
 
-def test_mcp_server_registers_four_tools():
+# ---------------------------------------------------------------- memory.check_answerable
+
+
+def test_check_answerable_yes_when_entity_named():
+    """问题里字面点名了图内实体 → 能答；而且**不产出注入内容**（它只是判断）。"""
+    tools, rag = _tools(answer=None)  # answer=None：任何 LLM 答案生成都会断言失败
+    out = asyncio.run(tools.check_answerable("张三在哪工作"))
+    assert out["answerable"] == "yes"
+    assert out["reason"] == "anchors_found"
+    assert out["anchors"] == ["张三"]
+    assert out["recall_only"] == []
+    assert "answer_context" not in out, "只读判断工具不该产出可注入内容"
+    assert rag.calls == [], "只读工具不得触发任何写"
+
+
+def test_check_answerable_prefers_longest_name():
+    """长名优先：问「北京中关村」不能把「北京」也算成第二个锚点（与 _literal_names 同语义）。"""
+    nodes = [
+        {"entity_id": "北京", "entity_type": "location"},
+        {"entity_id": "北京中关村", "entity_type": "place"},
+    ]
+    tools, _ = _tools(nodes=nodes)
+    out = asyncio.run(tools.check_answerable("北京中关村在哪里"))
+    assert out["anchors"] == ["北京中关村"]
+
+
+def test_check_answerable_no_anchor_lists_recall_candidates():
+    """问不到时要交白卷，但把「本来会召回谁」列出来——分诊用，不当证据。"""
+    tools, _ = _tools(scores={"张三": 0.42, "北京": 0.3})
+    out = asyncio.run(tools.check_answerable("火星殖民地的氧气批发价是多少"))
+    assert out["answerable"] == "no"
+    assert out["reason"] == "no_anchor"
+    assert out["anchors"] == []
+    assert [r["name"] for r in out["recall_only"]] == ["张三", "北京"]
+    assert "不是证据" in out["hint"]
+
+
+def test_check_answerable_empty_graph_is_its_own_reason():
+    """「库是空的」与「库里有东西但没这句」是两种不同的坏，必须分开报。"""
+    tools, _ = _tools(nodes=[])
+    out = asyncio.run(tools.check_answerable("张三在哪工作"))
+    assert out["answerable"] == "no"
+    assert out["reason"] == "empty_graph"
+    assert out["graph_nodes"] == 0
+
+
+def test_check_answerable_rejects_blank_query():
+    tools, _ = _tools()
+    for blank in ("", "   "):
+        with pytest.raises(ValueError, match="query 不能为空"):
+            asyncio.run(tools.check_answerable(blank))
+
+
+def test_check_answerable_verdict_ignores_top_k():
+    """top_k 只能改候选条数，不能改结论——否则它就是个隐形的相似度闸门。"""
+    tools, _ = _tools(scores={"张三": 0.9, "北京": 0.5, "字节跳动": 0.1})
+    one = asyncio.run(tools.check_answerable("火星基地", top_k=1))
+    all_ = asyncio.run(tools.check_answerable("火星基地", top_k=3))
+    assert one["answerable"] == all_["answerable"] == "no"
+    assert len(one["recall_only"]) == 1
+    assert len(all_["recall_only"]) == 3
+
+
+def test_check_answerable_survives_vdb_failure():
+    """向量库挂了不能翻转结论：本次判据只看字面锚点，失败降级写在 warnings 里。"""
+    tools, _ = _tools(vdb_boom=True)
+    out = asyncio.run(tools.check_answerable("火星殖民地的氧气批发价"))
+    assert out["answerable"] == "no"
+    assert out["recall_only"] == []
+    assert any("向量库" in w for w in out["warnings"])
+
+
+def test_check_answerable_agrees_with_search():
+    """本切片的核心：说 no ⟺ search 交白卷；说 yes ⟹ search 有内容。
+
+    两侧必须用**同一份**判据（`query._literal_names`）。一旦分叉，就会出现
+    「说能答、查回来是白卷」这种最让人火大的组合。
+    """
+    tools, _ = _tools(scores={"张三": 0.42})
+
+    no_side = asyncio.run(tools.check_answerable("火星殖民地的氧气批发价是多少"))
+    search_no = asyncio.run(
+        tools.search({"query": "火星殖民地的氧气批发价是多少", "task": "我们没有任何关于火星的记录"})
+    )
+    assert no_side["answerable"] == "no"
+    assert search_no["answer_context"] == ""
+
+    yes_side = asyncio.run(tools.check_answerable("张三在哪工作"))
+    search_yes = asyncio.run(
+        tools.search({"query": "张三在哪工作", "task": "张三在字节跳动上班，常驻北京"})
+    )
+    assert yes_side["answerable"] == "yes"
+    assert search_yes["answer_context"], "说能答就必须真的给得出东西"
+
+
+def test_mcp_server_registers_five_tools():
     pytest.importorskip("mcp", reason="MCP extra 没装：pip install -e \".[dev,mcp]\"")
     from graphkb.mcp_server import build_server
 
     app = build_server()
     tools = {t.name: t for t in app._tool_manager.list_tools()}
-    assert set(tools) == {"memory.search", "memory.expand", "memory.ingest", "memory.ingest_status"}
+    assert set(tools) == {
+        "memory.search",
+        "memory.check_answerable",
+        "memory.expand",
+        "memory.ingest",
+        "memory.ingest_status",
+    }
     # Context 是注入参数，不能出现在工具的入参 schema 里
     search_params = tools["memory.search"].parameters
     assert "context" in search_params["properties"]

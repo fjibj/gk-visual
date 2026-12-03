@@ -35,7 +35,7 @@ from .provenance import (
     for_entities,
     for_relations,
 )
-from .query import query
+from .query import _literal_names, query
 
 try:  # 只是为把 LightRAG 的多段描述拆开显示；拿不到就按约定值兜底
     from lightrag.utils import GRAPH_FIELD_SEP
@@ -131,6 +131,19 @@ def _int(value, default: int) -> int:
         return int(value)
     except (TypeError, ValueError):
         raise ValueError(f"预算必须是整数，收到 {value!r}") from None
+
+
+def _score_of(value) -> float | None:
+    """向量分数原样透传（拿不到就给 None，不臆造）。
+
+    不在 answerable 里拿它做任何判断——`check_answerable` 的结论只看字面锚点，
+    分数只是给人看「话题最接近的是谁」。这条限制很重要：一旦分数参与判定，
+    它就变成了 2026-08-30 已经废掉的那个相似度闸门。
+    """
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
 
 @dataclass
@@ -518,6 +531,7 @@ class MemoryTools:
         self._jobs_path = _jobs_file(cfg)  # 跨进程可查的票据（只到 job_id → doc_id）
         self._tasks: set[asyncio.Task] = set()
         self._graph_nodes: int | None = None  # 图规模缓存（自适应预算用），写侧完成后失效
+        self._node_names: list[str] | None = None  # 实体名缓存（answerable 用），同上失效
 
     # ---- 预算 ----
 
@@ -531,6 +545,101 @@ class MemoryTools:
                 logger.warning("读图规模失败（%s: %s），本次用固定默认预算", type(exc).__name__, exc)
                 self._graph_nodes = 0
         return self._graph_nodes
+
+    async def node_names(self) -> list[str]:
+        """图里所有实体名（缓存）。读不到就给空表——但空表会让 answerable 误报 empty_graph，
+        所以这一处失败必须大声说一次，不能静静当成「库是空的」。"""
+        if self._node_names is None:
+            try:
+                nodes = await self.rag.chunk_entity_relation_graph.get_all_nodes() or []
+                self._node_names = [
+                    str(n.get("entity_id") or n.get("id") or "") for n in nodes
+                ]
+                self._node_names = [n for n in self._node_names if n]
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("读实体名失败（%s: %s）", type(exc).__name__, exc)
+                self._node_names = []
+        return self._node_names
+
+    # ---- memory.check_answerable ----
+
+    async def check_answerable(self, query_text: str, top_k: int | None = None) -> dict:
+        """这个库答得了这个问题吗？——**只读、零 LLM、可复算**。
+
+        判据只有一条：问题里有没有字面出现的图内实体名（复用 `query._literal_names`，
+        与 `memory.search` 的锚点层**是同一份代码**——两份判据迟早打架）。
+        有锚点 = 能答；没有 = 答不了，但把向量本来会召回到谁列在 `recall_only` 里，
+        供人分诊「是图里真没东西，还是问错了」。
+
+        与 2026-11-22 f1 修复的对应关系：`search` 在没有字面锚点时交白卷，
+        这个工具就是把同一个结论**提前、免费**地说出来——省掉一次检索（和一次 LLM 抽词）。
+
+        `top_k` 只影响 `recall_only` 列几条，**不影响 answerable**：
+        改 top_k 不能改变判据，否则它就是个隐形的相似度闸门。
+        """
+        text = str(query_text or "").strip()
+        if not text:
+            raise ValueError("query 不能为空：没有问句就没有可判断的对象")
+
+        names = await self.node_names()
+        nodes = await self.graph_nodes()
+        if not names:
+            return {
+                "answerable": "no",
+                "reason": "empty_graph",
+                "anchors": [],
+                "recall_only": [],
+                "graph_nodes": nodes,
+                "hint": "库里一个实体都没有：先用 memory.ingest 导入文档，再问。",
+                "warnings": [],
+                "version": API_VERSION,
+            }
+
+        anchors = _literal_names(text, names)
+        recall_only: list[dict] = []
+        warnings: list[str] = []
+        if not anchors:
+            # 只在没字面锚点时花这一次向量查询（只走 embedding，不调 LLM）
+            try:
+                rows = await self.rag.entities_vdb.query(
+                    text, top_k=int(top_k or self.cfg.retrieval.hit_top_k)
+                )
+                for row in rows or []:
+                    name = row.get("entity_name")
+                    if name is None or str(name) not in names:
+                        continue
+                    recall_only.append({"name": str(name), "score": _score_of(row.get("distance"))})
+            except Exception as exc:  # noqa: BLE001 — 向量库挂了不能翻转结论
+                warnings.append(
+                    f"向量库查询失败（{type(exc).__name__}）：recall_only 为空，"
+                    "但本次结论只看字面锚点，不受影响。"
+                )
+
+        if anchors:
+            return {
+                "answerable": "yes",
+                "reason": "anchors_found",
+                "anchors": anchors,
+                "recall_only": [],
+                "graph_nodes": nodes,
+                "hint": f"可以查：问题点名了图里已有的 {len(anchors)} 个实体，直接调 memory.search。",
+                "warnings": warnings,
+                "version": API_VERSION,
+            }
+
+        return {
+            "answerable": "no",
+            "reason": "no_anchor",
+            "anchors": [],
+            "recall_only": recall_only,
+            "graph_nodes": nodes,
+            "hint": (
+                "问不到：问题里的实体一个也不在图里。要么换个库内实体的叫法，要么先 ingest 相关文档。"
+                "recall_only 只是「话题最接近的候选」，不是证据。"
+            ),
+            "warnings": warnings,
+            "version": API_VERSION,
+        }
 
     # ---- memory.search ----
 
@@ -600,7 +709,10 @@ class MemoryTools:
             warnings.append("问题与任务文本里都没有字面实体名，也没有可用兜底锚点。")
         elif anchor_mode == "vector_fallback":
             reasons.append("vector_fallback")
-            warnings.append("问题里没有字面实体名，锚点靠向量兜底选出——可靠性下降，别当强证据。")
+            warnings.append(
+                "问题里没有字面实体名：向量只按「话题相似」召回了几条候选，全都没进注入"
+                "（它们不是证据）。候选及其分数在 trace.recall_only，要原文可用 chunk:<id> 取。"
+            )
 
         entities = list(trace.get("entities", []))
         relationships = list(trace.get("relationships", []))
@@ -656,9 +768,22 @@ class MemoryTools:
                 "它们仍在 hits.chunks 里，既没丢也没算命中；要原文可用 chunk:<id> 调 memory.expand。"
             )
 
-        if result.trace_hit:
+        # 「空注入」的判据：**有没有分层出来的证据**，而不是「上下文里有没有东西」。
+        # 问题里没有图内实体时（no_anchor / vector_fallback），上下文是召回候选，不是证据；
+        # 把它们当事实塞给 agent，就会出现「问火星殖民地氧气批发价，回一段成都仓储调度」
+        # 这种事（2026-11-22 f1 考卷）。而 vdb_error 不在此列——那是故障降级，
+        # 把原样的上下文交出去比什么都不给好，只是标明没分层。
+        layered_evidence = bool(layers.get("anchors") or layers.get("cited"))
+        no_evidence = anchor_mode in ("no_anchor", "vector_fallback")
+        if result.trace_hit and (layered_evidence or not no_evidence):
             bundle = build_answer_context(
                 entities, relationships, kept_chunks, b.max_context_tokens
+            )
+        elif result.trace_hit:
+            bundle = ContextBundle()
+            warnings.append(
+                "问题里没有图内实体：answer_context 为空（交白卷），不拿话题相似的召回顶替证据。"
+                "候选在 trace.recall_only，需要时可带 id 去取。"
             )
         else:
             bundle = ContextBundle()
@@ -997,6 +1122,7 @@ class MemoryTools:
                 "relation_count": result.relation_count,
             }
             self._graph_nodes = None  # 图变了，自适应预算的档位得重算
+            self._node_names = None  # 同上：新实体进了图，answerable 的名单也跟着变
             job.status = "done"
             job.progress = "完成"
         except Exception as exc:  # noqa: BLE001 — 任务失败要如实回给调用方，不回滚也不假装成功

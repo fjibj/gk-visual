@@ -1,0 +1,110 @@
+{
+  "version": "gpu-obs-s7",
+  "mode": "OBSERVE",
+  "observe": true,
+  "total": 3,
+  "passed": 2,
+  "failed": 0,
+  "would_fail": 0,
+  "manual": 1,
+  "baseline": null,
+  "affected": null,
+  "scenarios": [
+    {
+      "name": "s7-memory-search-budget",
+      "category": "success",
+      "status": "PASS",
+      "checks": [
+        {
+          "name": "预算 200：注入不超过 200 token",
+          "pass": true,
+          "detail": "POST /api/_test/memory_search → 200"
+        },
+        {
+          "name": "预算 800：注入不超过 800 token",
+          "pass": true,
+          "detail": "POST /api/_test/memory_search → 200"
+        }
+      ]
+    },
+    {
+      "name": "s7-memory-search-trace",
+      "category": "success",
+      "status": "PASS",
+      "checks": [
+        {
+          "name": "Agent 面检索：锚点落在问题里的实体上",
+          "pass": true,
+          "detail": "POST /api/_test/memory_search → 200"
+        },
+        {
+          "name": "命中组件都真实存在于图上（无悬空引用）",
+          "pass": true,
+          "detail": "POST /api/_test/memory_search → 200"
+        }
+      ]
+    },
+    {
+      "name": "s7-visual-highlight-manual",
+      "category": "success",
+      "status": "MANUAL",
+      "checks": []
+    }
+  ],
+  "properties": [
+    {
+      "id": "PROP-01",
+      "name": "trace-determinism",
+      "invariant": "同一（问题, 证据文本, 图版本）必产生同一分层 trace（锚点/引用点/路径集合相同）",
+      "runs": 12,
+      "passed_runs": 12,
+      "failed_at_run": null,
+      "seed": null,
+      "status": "PASS",
+      "failed_check": null,
+      "detail": null,
+      "counterexample": null,
+      "shrunk_variables": [],
+      "judge_issue": false,
+      "elapsed_ms": 175100
+    },
+    {
+      "id": "PROP-02",
+      "name": "budget-conservation",
+      "invariant": "任意问题、任意 max_context_tokens 下，answer_context 的 token 数都不超过预算",
+      "runs": 15,
+      "passed_runs": 15,
+      "failed_at_run": null,
+      "seed": null,
+      "status": "PASS",
+      "failed_check": null,
+      "detail": null,
+      "counterexample": null,
+      "shrunk_variables": [],
+      "judge_issue": false,
+      "elapsed_ms": 195832
+    },
+    {
+      "id": "PROP-03",
+      "name": "trace-evidence-closure",
+      "invariant": "trace 中被引用的每个实体都存在于当前图中（没有悬空引用 / 孤儿节点）",
+      "runs": 12,
+      "passed_runs": 12,
+      "failed_at_run": null,
+      "seed": null,
+      "status": "PASS",
+      "failed_check": null,
+      "detail": null,
+      "counterexample": null,
+      "shrunk_variables": [],
+      "judge_issue": false,
+      "elapsed_ms": 207645
+    }
+  ],
+  "timestamp": 1795276435,
+  "property_summary": {
+    "total": 3,
+    "passed": 3,
+    "failed": 0
+  }
+}

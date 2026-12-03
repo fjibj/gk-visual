@@ -86,6 +86,8 @@ def build_server():
             "memory.search 检索：返回预算内的 answer_context（唯一建议注入上下文的内容）+ "
             "spill_refs（超预算、没注入但可取回）+ hits/trace（只用于审计与展示，别塞进 prompt）+ "
             "degraded/reason（据此决定信多少）。"
+            "memory.check_answerable 先问「这个库答不答得了」（只读、零 LLM）："
+            "说 no 就别再花一次 search了。"
             "memory.expand 把 spill_refs 里的引用取回原文。"
             "memory.ingest 写入：默认异步，回 job_id，用 memory.ingest_status 查进度。"
             "scope 在 server 启动时按 workspace 绑定，参数里没有团队/群/域。"
@@ -114,6 +116,23 @@ def build_server():
         - caller         仅记录，用于审计
         """
         return await _tools(ctx).search(context=context, budget=budget, mode=mode, caller=caller)
+
+    @app.tool(name="memory.check_answerable")
+    async def memory_check_answerable(
+        ctx: Context,
+        query: str,
+        top_k: int | None = None,
+    ) -> dict:
+        """先问「这个库答不答得了」，再决定要不要调 memory.search。
+
+        - query    用户问题原文
+        - top_k    只影响 recall_only 列几条候选，**不影响结论**
+
+        只读、零 LLM、可复算：判据是「问题里有没有字面出现的图内实体名」，与 memory.search
+        的锚点层是同一份代码。回 answerable=yes|no + reason + anchors + recall_only。
+        说 no 时看 recall_only 能分清「图里真没东西」还是「叫法不一样」。
+        """
+        return await _tools(ctx).check_answerable(query_text=query, top_k=top_k)
 
     @app.tool(name="memory.expand")
     async def memory_expand(

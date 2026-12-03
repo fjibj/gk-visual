@@ -75,3 +75,48 @@ def test_env_file_points_at_repo_root():
     """`.env` 只认仓库根那一份：从别的目录启动不该把密钥/地址丢在找不到的地方。"""
     assert ENV_FILE.parent == REPO_ROOT
     assert ENV_FILE.name == ".env"
+
+
+# ---------------------------------------------------------------- 关键词语言
+
+
+def test_keyword_extraction_prompt_pins_query_language(tmp_path):
+    """关键词要跟问题说同一种语言；这条链断了不会报错，只会静默失真。
+
+    链路是 `GKB_LANGUAGE` → `Config.language` → `addon_params["language"]` →
+    `_resolved_summary_language` → 喂进上游 `PROMPTS["keywords_extraction"]` 的
+    `{language}` 槽（那里写着「All extracted keywords MUST be in {language}」）。
+
+    为什么盯着它：抽出来的关键词要拿去**按字面**匹配实体名（`_literal_names`）。
+    中文问题抽成英文关键词（"张三" → "Zhang San"）时，锚点层一个也匹配不上，
+    全靠 bge-m3 的跨语言向量兜底——偶尔兜得住，所以不报错，但那是运气。
+
+    2026-11-21 换模型（qwen3.8-27b）时一度以为它抽成了英文，后来查明是探针用了
+    自己手搓的简化 prompt（根本没写语言约束）。上游模板本来就有这条，此用例把它钉死：
+    谁把 addon_params 丢了、或上游把 `{language}` 删了，这里先红。
+    """
+    from lightrag.prompt import PROMPTS
+
+    from graphkb.config import Config, EmbeddingConfig, LLMConfig
+    from graphkb.rag import build_rag
+
+    cfg = Config(
+        llm=LLMConfig(provider="mock"),
+        embedding=EmbeddingConfig(provider="mock", dim=8),
+        working_dir=str(tmp_path),  # 别对着真库建：那边是 1024 维，维度对不上会直接报错
+        language="Chinese",
+    )
+    rag = build_rag(cfg)
+    assert rag._addon_params.get("language") == "Chinese"
+    assert rag._resolved_summary_language == "Chinese"
+
+    template = PROMPTS["keywords_extraction"]
+    assert "{language}" in template, "上游模板不再带 {language}：语言约束丢了"
+    rendered = template.format(query="张三在哪工作", examples="", language=cfg.language)
+    assert "MUST be in Chinese" in rendered
+
+
+def test_language_defaults_to_chinese_when_unset(monkeypatch):
+    """不配也得是中文：这是中文知识库，默认英文关键词等于默认降精度。"""
+    monkeypatch.delenv("GKB_LANGUAGE", raising=False)
+    assert load_config().language == "Chinese"

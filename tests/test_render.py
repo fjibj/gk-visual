@@ -268,8 +268,13 @@ def test_hit_trace_path_node_attrs_come_from_graph():
     assert by_name["演唱会"]["description"] == "一场演出"
 
 
-def test_hit_trace_vector_fallback_is_flagged():
-    """问题里没有字面实体名（代词/省略）→ 退到向量 top1 当锚点，并显式标注不可靠。"""
+def test_hit_trace_vector_fallback_never_promotes_an_anchor():
+    """问题里没有字面实体名（代词/省略）→ **不**拿向量 top1 当锚点，只报告不注入。
+
+    2026-11-22 改了行为：以前会把向量第一名提拔成锚点并注入，导致问「火星殖民地
+    氧气批发价」时拿到了成都的仓储调度说明。向量只懂话题相似，不懂「问的是不是它」；
+    猜到的只能当线索，不能当证据。这条用例锁住新契约。
+    """
     rag = _FakeRag(
         entities_vdb=_FakeVdb([{"entity_name": "张三", "distance": 0.4}, {"entity_name": "字节跳动", "distance": 0.3}])
     )
@@ -277,9 +282,18 @@ def test_hit_trace_vector_fallback_is_flagged():
     out = asyncio.run(_hit_trace(rag, "他最近怎么样", "没有更多记录。", trace))
 
     assert out["hit_layers"]["anchor_mode"] == "vector_fallback"
-    assert out["hit_layers"]["anchors"] == ["张三"]
-    assert _names(out) == {"张三"}
-    assert out["relationships"] == []  # 答案没引用任何关系 → 不硬凑邻居充数
+    assert out["hit_layers"]["anchors"] == []
+    assert out["hit_layers"]["cited"] == []
+    # 降级契约：召回上下文原样保留（不丢信息），但一律不分层——没有谁是证据
+    assert _names(out) == {"张三", "字节跳动"}
+    assert all(e["layer"] is None for e in out["entities"])
+    assert all(r["layer"] is None for r in out["relationships"])
+
+    # 线索不丢：本来会召回谁、分数多少，照样报给调用方，供人分诊
+    recall = [r["name"] for r in out["hit_layers"]["recall_only"]]
+    assert set(recall) == {"张三", "字节跳动"}
+    scores = [r["score"] for r in out["hit_layers"]["recall_only"]]
+    assert scores == sorted(scores, reverse=True)  # 按分数降序，离问题最近的排前面
 
 
 def test_hit_trace_flags_entities_missing_from_graph():
