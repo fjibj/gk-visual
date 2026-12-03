@@ -11,7 +11,9 @@ from graphkb.triggers import (
     EntityProbe,
     SessionGate,
     TriggerEngine,
+    TriggerLog,
     short_anchor,
+    summarize,
 )
 
 NAMES = ["张三", "北京", "字节跳动"]
@@ -267,3 +269,164 @@ def test_config_reads_trigger_gate_from_env(monkeypatch):
 
     monkeypatch.setenv("GKB_TRIGGER_K", "9")
     assert load_config().triggers.autonomous_limit == 9
+
+
+# ---------------------------------------------------------------- S11 决策日志
+
+
+def _logged_engine(tmp_path, search=None, gate=None, shadow=False):
+    path = tmp_path / "sub" / "trigger_log.jsonl"  # 父目录故意不给：日志要自己建
+    engine = TriggerEngine(
+        search=search or _Search(),
+        probe=EntityProbe(NAMES),
+        gate=gate,
+        shadow=shadow,
+        log=TriggerLog(path),
+        session="s1",
+    )
+    return engine, path
+
+
+def test_every_fire_is_logged_including_the_skipped(tmp_path):
+    """探不到实体也要落一条——「为什么没想起」必须和「为什么想起」一样看得见。"""
+    engine, path = _logged_engine(tmp_path)
+    asyncio.run(engine.on_context("今天天气不错"))
+    asyncio.run(engine.on_plan("帮张三整理周报"))
+
+    rows = TriggerLog.read(path)
+    assert len(rows) == 2
+    assert rows[0]["hook"] == "H3" and rows[0]["skipped"] == "no_entity"
+    assert rows[1]["hook"] == "H1" and rows[1]["queried"] is True
+    assert all(row["ts"] and row["session"] == "s1" for row in rows)
+
+
+def test_shadow_records_but_does_not_hand_out_context(tmp_path):
+    """影子模式的核心：照算、照记，但调用方拿不到可注入内容。"""
+    engine, path = _logged_engine(tmp_path, shadow=True)
+    out = asyncio.run(engine.on_context("张三在北京"))
+
+    assert out.result is None, "影子模式不得把上下文交出去"
+    assert out.event.queried is True
+    assert out.event.hit is True, "但“本来会命中”必须记下来"
+    assert out.event.context_tokens == 12
+    assert out.event.shadow is True
+
+    row = TriggerLog.read(path)[0]
+    assert row["shadow"] is True and row["hit"] is True
+
+
+def test_log_is_append_only(tmp_path):
+    engine, path = _logged_engine(tmp_path)
+    asyncio.run(engine.on_plan("张三的周报"))
+    first = path.read_text(encoding="utf-8")
+    asyncio.run(engine.on_plan("北京的周报"))
+    second = path.read_text(encoding="utf-8")
+
+    assert second.startswith(first), "第二次触发不能把第一次的行冲掉"
+    assert len(TriggerLog.read(path)) == 2
+
+
+def test_search_error_is_logged_and_swallowed(tmp_path):
+    engine, path = _logged_engine(tmp_path, search=_Search(boom=True))
+    out = asyncio.run(engine.on_plan("张三的周报"))
+
+    assert out.result is None
+    assert out.event.hit is False
+    rows = TriggerLog.read(path)
+    assert len(rows) == 1
+    assert str(rows[0]["reason"]).startswith("search_error")
+    assert rows[0]["queried"] is True
+
+
+def test_unwritable_log_does_not_break_the_trigger(tmp_path):
+    """日志不值得一次崩溃：写盘失败只记一笔 warning，触发照常完成。"""
+    blocker = tmp_path / "blocked"
+    blocker.write_text("x", encoding="utf-8")  # 同名的普通文件 → 建不了目录
+    log = TriggerLog(blocker / "trigger_log.jsonl")
+    engine = TriggerEngine(
+        search=_Search(), probe=EntityProbe(NAMES), log=log, session="s1"
+    )
+
+    out = asyncio.run(engine.on_plan("张三的周报"))
+
+    assert out.event.hit is True, "写盘失败不影响查询本身"
+    assert log.failures == 1
+    assert len(engine.events) == 1, "内存事件仍要留下，否则连现场都没了"
+
+
+def test_read_skips_broken_lines(tmp_path):
+    path = tmp_path / "log.jsonl"
+    path.write_text(
+        '{"hook": "H1", "queried": true}\n半行截断{\n\n[1,2]\n{"hook": "H3"}\n',
+        encoding="utf-8",
+    )
+    rows = TriggerLog.read(path)
+    assert [r["hook"] for r in rows] == ["H1", "H3"], "非 JSON / 非对象行跳过，其余照读"
+
+
+def test_reset_rotates_session(tmp_path):
+    engine, _ = _logged_engine(tmp_path)
+    first = engine.session
+    engine.reset()
+    assert engine.session != first
+    engine.reset(new_session=False)
+    assert engine.session == engine.session
+
+
+def test_shadow_still_spends_the_gate(tmp_path):
+    """影子不是免费：它真发起查询，所以扣格。"""
+    engine, _ = _logged_engine(tmp_path, gate=SessionGate(2), shadow=True)
+    for text in ("张三", "北京", "字节跳动"):
+        out = asyncio.run(engine.on_context(text))
+    assert out.event.skipped == "gate_exhausted"
+    assert engine.gate.used == 2
+
+
+def test_summarize_is_pure_and_counts_by_hook():
+    records = [
+        {"hook": "H3", "queried": True, "hit": True, "context_tokens": 100, "session": "a"},
+        {"hook": "H3", "queried": True, "hit": False, "context_tokens": 200, "session": "a"},
+        {"hook": "H3", "queried": False, "skipped": "no_entity", "session": "a"},
+        {"hook": "H3", "queried": False, "skipped": "gate_exhausted", "session": "b"},
+        {"hook": "H1", "queried": True, "hit": True, "shadow": True, "session": "b"},
+        {"hook": "H1", "queried": True, "reason": "search_error:ConnectError", "hit": False},
+    ]
+    out = summarize(records)
+    assert out == summarize(list(records)), "纯函数：同输入必得同输出"
+    assert out["total"] == 6 and out["sessions"] == 2
+
+    h3 = out["by_hook"]["H3"]
+    assert (h3["fires"], h3["queried"], h3["hit"]) == (4, 2, 1)
+    assert h3["hit_rate"] == 0.5, "分母是真发起查询的次数，不是触发次数"
+    assert h3["skipped"] == {"no_entity": 1, "gate_exhausted": 1}
+    assert h3["context_tokens_avg"] == 150.0
+
+    h1 = out["by_hook"]["H1"]
+    assert (h1["shadowed"], h1["would_inject"], h1["errors"]) == (1, 1, 1)
+
+
+def test_summarize_reports_null_instead_of_zero_when_never_queried():
+    out = summarize([{"hook": "H3", "queried": False, "skipped": "no_entity"}])
+    assert out["by_hook"]["H3"]["hit_rate"] is None, (
+        "0 会被读成「查了但全没中」，得用 null"
+    )
+
+
+def test_log_off_writes_nothing(tmp_path):
+    log = TriggerLog(None)
+    engine = TriggerEngine(search=_Search(), probe=EntityProbe(NAMES), log=log)
+    asyncio.run(engine.on_plan("张三的周报"))
+
+    assert log.enabled is False
+    assert log.append(engine.events[0]) is False
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_config_reads_shadow_and_log_path(monkeypatch, tmp_path):
+    from graphkb.config import load_config
+
+    monkeypatch.setenv("GKB_TRIGGER_SHADOW", "true")
+    monkeypatch.setenv("GKB_TRIGGER_LOG", str(tmp_path / "t.jsonl"))
+    cfg = load_config()
+    assert cfg.triggers.shadow is True
+    assert cfg.triggers.log_path.endswith("t.jsonl")

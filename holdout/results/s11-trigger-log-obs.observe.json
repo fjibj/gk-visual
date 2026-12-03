@@ -1,0 +1,65 @@
+{
+  "version": "s11-trigger-log-obs",
+  "mode": "OBSERVE",
+  "observe": true,
+  "total": 2,
+  "passed": 2,
+  "failed": 0,
+  "would_fail": 0,
+  "manual": 0,
+  "baseline": null,
+  "affected": null,
+  "scenarios": [
+    {
+      "name": "s11-trigger-log-records-skip",
+      "category": "success",
+      "status": "PASS",
+      "checks": [
+        {
+          "name": "探不到实体：不查，但要落一条日志",
+          "pass": true,
+          "detail": "POST /api/_test/trigger → 200"
+        },
+        {
+          "name": "探针真的挂上了夹具的实体（不是空探针在跑）",
+          "pass": true,
+          "detail": "POST /api/_test/trigger → 200"
+        },
+        {
+          "name": "点名了图上实体：日志里能看见锚点",
+          "pass": true,
+          "detail": "POST /api/_test/trigger → 200"
+        }
+      ]
+    },
+    {
+      "name": "s11-trigger-gate-and-shadow",
+      "category": "boundary",
+      "status": "PASS",
+      "checks": [
+        {
+          "name": "K=0：一次自动查询都不许发，但仍要留证据",
+          "pass": true,
+          "detail": "POST /api/_test/trigger → 200"
+        },
+        {
+          "name": "影子模式不改变「查不查」的判断",
+          "pass": true,
+          "detail": "POST /api/_test/trigger → 200"
+        },
+        {
+          "name": "空文本不崩：也是一条 no_entity",
+          "pass": true,
+          "detail": "POST /api/_test/trigger → 200"
+        }
+      ]
+    }
+  ],
+  "properties": [],
+  "timestamp": 1796302435,
+  "property_summary": {
+    "total": 0,
+    "passed": 0,
+    "failed": 0
+  }
+}

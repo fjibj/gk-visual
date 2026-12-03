@@ -15,7 +15,7 @@ from .providers import build_embedding, build_llm
 from .query import query
 from .rag import init_rag
 from .render import render
-from .triggers import EntityProbe, SessionGate, TriggerEngine
+from .triggers import EntityProbe, SessionGate, TriggerEngine, TriggerLog, summarize
 
 
 async def _doctor() -> int:
@@ -116,6 +116,8 @@ async def _trigger(phase: str, anchor: str, context: str = "", gate: int | None 
             search=tools.search,
             probe=probe,
             gate=SessionGate(gate if gate is not None else cfg.triggers.autonomous_limit),
+            shadow=cfg.triggers.shadow,
+            log=TriggerLog(cfg.triggers.log_path or None),
         )
         if phase == "plan":
             outcome = await engine.on_plan(anchor)
@@ -130,6 +132,18 @@ async def _trigger(phase: str, anchor: str, context: str = "", gate: int | None 
 
     payload = {"probe_size": probe_size, **outcome.as_dict()}
     print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _trigger_log(path: str) -> int:
+    """读回触发决策日志并出计数（S11）。不读模型、不连图——只算账。"""
+    cfg = load_config()
+    target = path or cfg.triggers.log_path
+    if not target:
+        print("没有日志可看：传一个路径，或设 GKB_TRIGGER_LOG=<路径>")
+        return 2
+    rows = TriggerLog.read(target)
+    print(json.dumps({"path": str(target), **summarize(rows)}, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -172,6 +186,9 @@ def main() -> None:
     p_trigger.add_argument("--context", default="", help="H2/H0 的补充文本（上下文 / 证据）")
     p_trigger.add_argument("--gate", type=int, default=None, help="本次会话总闸 K（默认读 GKB_TRIGGER_K）")
 
+    p_tlog = sub.add_parser("trigger-log", help="读回触发决策日志并出计数（S11 影子样本）")
+    p_tlog.add_argument("path", nargs="?", default="", help="日志路径（默认读 GKB_TRIGGER_LOG）")
+
     args = parser.parse_args()
     load_repo_dotenv()
 
@@ -189,6 +206,8 @@ def main() -> None:
         raise SystemExit(
             asyncio.run(_trigger(args.phase, args.anchor, args.context, args.gate))
         )
+    if args.cmd == "trigger-log":
+        raise SystemExit(_trigger_log(args.path))
     parser.print_help()
 
 

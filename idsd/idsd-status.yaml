@@ -4,7 +4,7 @@
 workflow:
   type: planned-build
   project: graph-knowledge-base
-  current_slice: slice-9-answerability-check
+  current_slice: slice-11-trigger-decision-log
   status: in_progress
 
 slices:
@@ -48,47 +48,52 @@ slices:
     status: in_progress
     note: 2026-12-03 实现 + 8 条 pytest 全通；holdout `s9-*` 9 个 check 中 7 绿，两条 E3'（与 memory.search 同结论）因 LLM 上游不可用未验（ConnectError）。见 idsd/checkpoints/slice-9-answerability-check-v1.md
     depends_on: [slice-1-doc-to-graph, slice-3-retrieval-transparency]
+  - id: slice-11-trigger-decision-log
+    name: 触发器决策日志 + 影子模式（规则预算 +0）
+    status: in_progress
+    note: 2026-12-03 实现：TriggerLog JSONL 落盘 + shadow + summarize + cli trigger-log + /api/_test/trigger；pytest 229 passed；holdout s11 6/6 全绿（零 LLM）。影子「照算」半边待上游。见 idsd/checkpoints/slice-11-trigger-decision-log-v1.md
+    depends_on: [slice-1-doc-to-graph]
 
 steps:
   - id: 1
     name: 编写 Intent
     status: completed
-    artifact: idsd/intents/slice-9-answerability-check/intent.md
-    note: 2026-12-03 立项（来源：四篇外部拆解分诊，NVIDIA auto-ontology 借件）
+    artifact: idsd/intents/slice-11-trigger-decision-log/intent.md
+    note: 2026-12-03 立项（来源：分诊采纳项 #4，影子模式 + 过程记忆）
   - id: 2
     name: 编写 Expectations
     status: completed
-    artifact: idsd/intents/slice-9-answerability-check/expectations.md
-    note: E1–E7，成功判据：说能答 ⟺ memory.search 的 answer_context 非空
+    artifact: idsd/intents/slice-11-trigger-decision-log/expectations.md
+    note: E1–E8，E8（真栈影子）因上游不可用标 pending
   - id: 3
     name: 组装 Context
     status: completed
-    note: 未单独组装 context-bundle——判据选型（复用 query._literal_names，不新增相似度闸门）的根据写在 intent 与 2026-08-30 检索编码笔记里
+    note: 未单独组装 context-bundle——背景（K/扫描窗口都是拍的、事件只在内存）已写进 intent §背景
   - id: 4
     name: 规划实现路径
     status: completed
-    note: 改动面：memory_api.check_answerable/node_names/_score_of + mcp_server 注册工具 + testing 端点 + tests/test_mcp.py + holdout s9-*
+    note: 改动面：triggers.TriggerLog/summarize/shadow + config.TriggerConfig 两个开关 + cli trigger-log + testing 端点 + tests/test_triggers.py + holdout s11-*
   - id: 5
     name: 逐切片构建
     status: completed
-    note: 2026-12-03 check_answerable 落地；MCP 工具数 4→5；端点 /api/_test/check_answerable（GKB_TEST_MODE 才挂载）；pytest 209→217 passed
+    note: 2026-12-03 落地；关键取舍：日志失败只 warning（日志不在关键路径）、hit_rate 分母只算真查询、影子照扣总闸
   - id: 6
     name: 运行 Holdout 评估
-    status: in_progress
-    note: s9-answerable-obs2（--slice=s9）9 个 check 7 绿 / 2 红；红的都是与 memory.search 对比的两条（E3'），原因是 GPUStack 9001 端口不通，非实现缺陷；上游恢复后补跑 --slice=s9 与全量 observe
+    status: completed
+    note: s11-trigger-log-obs（--slice=s11）2 场景 6/6 绿，全部零 LLM；真栈影子待上游
   - id: 7
     name: 记录检查点
     status: completed
-    artifact: idsd/checkpoints/slice-9-answerability-check-v1.md
+    artifact: idsd/checkpoints/slice-11-trigger-decision-log-v1.md
   - id: 8
     name: 用户验收
     status: pending
-    note: 待用户确认是否让 agent 面正式启用 memory.check_answerable（当前已注册，未写入调用约定）
+    note: 待用户确认影子模式默认关、以及是否现在就接到真 harness（cc-weixin / 最小 runner）
 
 summary:
   total_steps: 8
-  completed: 6
-  in_progress: 1
+  completed: 7
+  in_progress: 0
   pending: 1
   failed: 0
 
@@ -98,7 +103,7 @@ harness:
   source: fjibj/fangjin-skills-factory → idsd-harness
   judge: holdout/evaluate.ts
   legacy_judge: holdout/evaluate.py（S1–S8 历史判据，保留不动）
-  scenarios: 17（14→17：S9 新增 s9-answerable-yes / -no-blank / -input-guards）
+  scenarios: 20（17 + S11 的 s11-trigger-log-records-skip / s11-trigger-gate-and-shadow）
   properties: 3（PROP-01 确定性 / PROP-02 预算守恒 / PROP-03 证据闭合）
   invariants: 6（idsd/invariants.json）
   fixtures: kb-small（9 实体 / 12 关系 / 2 文档 / 4 块，由 scripts/make_holdout_fixtures.py 生成）

@@ -62,6 +62,9 @@ cp .env.example .env      # .env 已被 .gitignore 排除，密钥不会入库
 | `GKB_MAX_HOPS` | `4` | 锚点↔答案引用点最多连几跳，连不上就报「无路径」 |
 | `GKB_MAX_PATHS` | `6` | 等长最短路最多展示几条（有歧义时宁可全显示） |
 | `GKB_MAX_UPLOAD_MB` | `50` | 文件上传大小上限（S8） |
+| `GKB_TRIGGER_K` | `5` | 会话内自动查询上限（调度上限，不是判据） |
+| `GKB_TRIGGER_SHADOW` | `false` | **影子模式**：照算、照记，但不把结果交给调用方（S11） |
+| `GKB_TRIGGER_LOG` | 空 | 触发决策日志路径（JSONL，空 = 不落盘）（S11） |
 
 后三个是「防爆炸上限」，不是调优旋钮：改它们不改变命中判据本身（锚点 / 答案引用 / 最短路），只改变允许多宽。判据的来历与五轮演进见 [`idsd/notes/retrieval-hit-and-highlight-encoding-log.md`](<idsd/notes/retrieval-hit-and-highlight-encoding-log.md>)。
 
@@ -276,6 +279,21 @@ python -m graphkb.cli trigger named "张三在哪工作" --gate 0          # H0�
 ```
 
 输出是完整的触发事件（`hook / anchor / entities / queried / skipped / hit / degraded / gate_left / context_tokens`）+ `memory.search` 的原样结果。
+
+### 决策日志与影子模式（S11）
+
+`GKB_TRIGGER_LOG=data/trigger_log.jsonl` 打开落盘后，**每一次触发**（包括探不到实体、被总闸拦下的那些）都会追加一行 JSON：`ts / session / hook / anchor / entities / queried / skipped / hit / degraded / reason / gate_left / shadow / context_tokens / spill`。
+写盘失败只记一条 warning，**不带崩正在干的活**；读回时坏行跳过。
+
+```bash
+python -m graphkb.cli trigger-log data/trigger_log.jsonl   # 按 hook 出计数
+```
+
+汇总只做计数与均值：`fires / queried / hit / hit_rate / skipped{no_entity,gate_exhausted} / errors / shadowed / would_inject / context_tokens_avg`。`hit_rate` 的分母是**真发起查询**的次数；一次都没查就记 `null`，不记 0。
+
+`GKB_TRIGGER_SHADOW=true` 时查询照发、事件照记，但 `TriggerOutcome.result` 交 `None`——调用方拿不到上下文，也就不会注入。日志里 `shadow=true` 与普通触发可区分，`would_inject` 数的就是「影子下本来会注入」的那几次。**影子不是免费**：它真发查询，所以照扣总闸的格。
+
+> 这一片只负责让样本存在。**不做任何自动判断**（不因为命中率低就自动关 H3，不自动改 K）——那是有人看过样本之后的事。
 
 ## 12. 安全注意
 

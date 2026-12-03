@@ -41,8 +41,13 @@ M1 约定下 query 与 task 相等会让证据层塌成空、退化成人类面�
 
 from __future__ import annotations
 
+import json
 import logging
+import threading
+import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -181,6 +186,7 @@ class TriggerEvent:
     reason: str | None = None
     gate_left: int | None = None
     exempt: bool = False
+    shadow: bool = False
     context_tokens: int | None = None
     spill: int | None = None
 
@@ -198,6 +204,7 @@ class TriggerEvent:
             "reason": self.reason,
             "gate_left": self.gate_left,
             "exempt": self.exempt,
+            "shadow": self.shadow,
             "context_tokens": self.context_tokens,
             "spill": self.spill,
         }
@@ -222,6 +229,138 @@ def short_anchor(text: str, limit: int = SHORT_ANCHOR_CHARS) -> str:
     return collapsed[:limit]
 
 
+# ---------------------------------------------------------------- 决策日志
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+class TriggerLog:
+    """触发决策的追加日志（JSONL，一行一次触发）。
+
+    **只记录，不判断**：这里没有阈值、没有建议 K 值，写进去的就是当时发生了什么。
+    日志不在关键路径上：任何异常都被吞掉并降级成一条 warning——
+    记忆查挂了已经够糟，不该再因为一行记录把正在干的活带崩。
+    """
+
+    def __init__(self, path: str | Path | None = None):
+        self.path = Path(path) if path else None
+        self._lock = threading.Lock()
+        self.failures = 0
+
+    @property
+    def enabled(self) -> bool:
+        return self.path is not None
+
+    def append(self, event: TriggerEvent, session: str | None = None) -> bool:
+        """追加一行。返回是否真写下去了（关掉日志时恒 False，不是错误）。"""
+        if self.path is None:
+            return False
+        line = {"ts": _now_iso(), "session": session or "", **event.as_dict()}
+        try:
+            with self._lock:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                with self.path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(line, ensure_ascii=False) + "\n")
+            return True
+        except Exception as exc:  # noqa: BLE001 — 一条日志不值得一次崩溃
+            self.failures += 1
+            logger.warning(
+                "触发日志写盘失败（%s: %s），本次丢弃这一行", type(exc).__name__, exc
+            )
+            return False
+
+    @staticmethod
+    def read(path: str | Path) -> list[dict]:
+        """读回日志。坏行跳过——半行只在写一半就崩时出现，不该让整份日志读不出来。"""
+        rows: list[dict] = []
+        p = Path(path)
+        if not p.is_file():
+            return rows
+        for raw in p.read_text(encoding="utf-8", errors="replace").splitlines():
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                obj = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                rows.append(obj)
+        return rows
+
+
+def summarize(records: list[dict]) -> dict:
+    """把日志行换成计数。**纯函数**：不读文件、不看时钟、不判好坏。
+
+    `hit_rate` 的分母是**真发起查询**的次数（不是触发次数）：探不到实体、被总闸拦下
+    的那几次不该拉低命中率。一次都没查就记 `null` 而不是 0——0 会被读成「查了但全没中」。
+    """
+    by_hook: dict[str, dict] = {}
+    sessions: set[str] = set()
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        hook = str(rec.get("hook") or "?")
+        slot = by_hook.setdefault(
+            hook,
+            {
+                "fires": 0,
+                "queried": 0,
+                "hit": 0,
+                "skipped": {"no_entity": 0, "gate_exhausted": 0},
+                "errors": 0,
+                "shadowed": 0,
+                "would_inject": 0,
+                "tokens_total": 0,
+                "tokens_n": 0,
+            },
+        )
+        slot["fires"] += 1
+        session = str(rec.get("session") or "")
+        if session:
+            sessions.add(session)
+        skipped = rec.get("skipped")
+        if skipped:
+            key = str(skipped)
+            slot["skipped"][key] = slot["skipped"].get(key, 0) + 1
+        queried = bool(rec.get("queried"))
+        if queried:
+            slot["queried"] += 1
+        shadow = bool(rec.get("shadow"))
+        if shadow:
+            slot["shadowed"] += 1
+        if rec.get("hit"):
+            slot["hit"] += 1
+            if shadow:
+                slot["would_inject"] += 1
+        if str(rec.get("reason") or "").startswith("search_error"):
+            slot["errors"] += 1
+        tokens = rec.get("context_tokens")
+        if queried and isinstance(tokens, int):
+            slot["tokens_total"] += tokens
+            slot["tokens_n"] += 1
+
+    hooks_out: dict[str, dict] = {}
+    for hook, slot in sorted(by_hook.items()):
+        queried = slot["queried"]
+        hooks_out[hook] = {
+            "fires": slot["fires"],
+            "queried": queried,
+            "hit": slot["hit"],
+            "hit_rate": round(slot["hit"] / queried, 3) if queried else None,
+            "skipped": dict(slot["skipped"]),
+            "errors": slot["errors"],
+            "shadowed": slot["shadowed"],
+            "would_inject": slot["would_inject"],
+            "context_tokens_avg": (
+                round(slot["tokens_total"] / slot["tokens_n"], 1) if slot["tokens_n"] else None
+            ),
+        }
+    return {"total": sum(h["fires"] for h in hooks_out.values()), "sessions": len(sessions), "by_hook": hooks_out}
+
+
 # ---------------------------------------------------------------- 引擎
 
 
@@ -237,11 +376,17 @@ class TriggerEngine:
         probe: EntityProbe | None = None,
         gate: SessionGate | None = None,
         budget: dict | None = None,
+        shadow: bool = False,
+        log: TriggerLog | None = None,
+        session: str | None = None,
     ):
         self._search = search
         self.probe = probe if probe is not None else EntityProbe()
         self.gate = gate if gate is not None else SessionGate()
         self.budget = budget
+        self.shadow = shadow
+        self.log = log if log is not None else TriggerLog(None)
+        self.session = session or uuid.uuid4().hex[:8]
         self.events: list[TriggerEvent] = []
 
     # ---- 四个口子 ----
@@ -268,12 +413,26 @@ class TriggerEngine:
     def trace(self) -> list[dict]:
         return [e.as_dict() for e in self.events]
 
-    def reset(self) -> None:
-        """新的会话 / 新的任务段：总闸重开、事件清空（探针保留，图没变就不用重载）。"""
+    def reset(self, new_session: bool = True) -> None:
+        """新的会话 / 新的任务段：总闸重开、事件清空（探针保留，图没变就不用重载）。
+
+        `new_session=True` 时换一个会话号——日志里的行才能按会话分开数。
+        """
         self.events.clear()
         self.gate.used = 0
+        if new_session:
+            self.session = uuid.uuid4().hex[:8]
+
+    def summarize(self) -> dict:
+        """给当前事件算一遍计数（与落盘日志同一份 `summarize`，避免两套口径）。"""
+        return summarize([e.as_dict() for e in self.events])
 
     # ---- 内部 ----
+
+    def _record(self, event: TriggerEvent) -> None:
+        """一处落两处：内存事件 + 落盘日志。日志失败不影响内存。"""
+        self.events.append(event)
+        self.log.append(event, self.session)
 
     async def _fire(
         self,
@@ -292,6 +451,7 @@ class TriggerEngine:
             anchor=anchor,
             entities=entities,
             exempt=exempt,
+            shadow=self.shadow,
             gate_left=self.gate.left,
         )
 
@@ -299,13 +459,13 @@ class TriggerEngine:
             # 自动钩子探不到实体就不查（H3 的定义本来就是这样，H1/H2 同理）：
             # query 与 task 相等会触发 texts_equal 退化 → 白花一次 LLM 生成答案。
             event.skipped = "no_entity"
-            self.events.append(event)
+            self._record(event)
             return TriggerOutcome(event)
 
         if not exempt and not self.gate.take():
             event.skipped = "gate_exhausted"
             event.gate_left = self.gate.left
-            self.events.append(event)
+            self._record(event)
             return TriggerOutcome(event)
 
         event.queried = True
@@ -318,7 +478,7 @@ class TriggerEngine:
             logger.warning("触发查询失败 hook=%s：%s: %s", hook, type(exc).__name__, exc)
             event.reason = f"search_error:{type(exc).__name__}"
             event.hit = False
-            self.events.append(event)
+            self._record(event)
             return TriggerOutcome(event, None)
 
         event.hit = bool(result.get("answer_context"))
@@ -327,5 +487,7 @@ class TriggerEngine:
         used = (result.get("trace") or {}).get("budget_used") or {}
         event.context_tokens = used.get("context_used")
         event.spill = used.get("context_spilled")
-        self.events.append(event)
-        return TriggerOutcome(event, result)
+        self._record(event)
+        # 影子模式：照算、照记，但不把结果交出去——注入这件事由调用方决定，
+        # 这里只负责让它在没有结果的情况下也能观察到「本来会注入什么」。
+        return TriggerOutcome(event, None if self.shadow else result)

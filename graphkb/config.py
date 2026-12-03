@@ -87,6 +87,10 @@ class TriggerConfig:
     """
 
     autonomous_limit: int = 5
+    # S11 决策观测：两个开关都**不参与判断**。
+    # shadow=True 照算、照记，但不把结果交给调用方；log_path 为空 = 不落盘。
+    shadow: bool = False
+    log_path: str = ""
 
 
 @dataclass
@@ -126,7 +130,11 @@ def load_config() -> Config:
             max_hops=int(_env("GKB_MAX_HOPS", "4")),
             max_paths=int(_env("GKB_MAX_PATHS", "6")),
         ),
-        triggers=TriggerConfig(autonomous_limit=int(_env("GKB_TRIGGER_K", "5"))),
+        triggers=TriggerConfig(
+            autonomous_limit=int(_env("GKB_TRIGGER_K", "5")),
+            shadow=_bool(_env("GKB_TRIGGER_SHADOW", "false")),
+            log_path=_env("GKB_TRIGGER_LOG", ""),
+        ),
         working_dir=resolve_dir(_env("GKB_WORKING_DIR", "./data")),
         language=_env("GKB_LANGUAGE", "Chinese"),
         workspace=_env("GKB_WORKSPACE", ""),

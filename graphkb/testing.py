@@ -16,6 +16,7 @@ import hashlib
 import json
 import logging
 import os
+import tempfile
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
@@ -24,6 +25,7 @@ from pydantic import BaseModel
 from .config import REPO_ROOT
 from .memory_api import MemoryTools
 from .rag import reset_rag
+from .triggers import EntityProbe, SessionGate, TriggerEngine, TriggerLog, summarize
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +114,15 @@ class SearchBody(BaseModel):
 class AnswerableBody(BaseModel):
     question: str
     top_k: int | None = None
+
+
+class TriggerBody(BaseModel):
+    hook: str = "H3"  # H1 plan / H2 stuck / H3 context / H0 named
+    text: str
+    error: str | None = None
+    k: int | None = None
+    shadow: bool = False
+    log: bool = True
 
 
 # ---- 路由 ----
@@ -209,6 +220,54 @@ def build_test_router() -> APIRouter:
             return await tools.check_answerable(query_text=question, top_k=body.top_k)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/trigger")
+    async def trigger(request: Request, body: TriggerBody):
+        """抬一次钩子，把触发事件与落盘日志的尾行一起交出来（S11）。
+
+        与 `/memory_search` 一样，背后是**同一个实现**（`TriggerEngine` + `MemoryTools.search`），
+        只是换了个入口。日志写到本次请求专属的临时目录，读完就丢——不往 data/ 里丢垃圾。
+
+        零 LLM 的两条路径（探不到实体 / 总闸 K=0）在模型不可用时也能判。
+        """
+        cfg = request.app.state.cfg
+        tools = MemoryTools(cfg, request.app.state.rag)
+        probe = EntityProbe()
+        await probe.refresh(request.app.state.rag)
+
+        tmp = Path(tempfile.mkdtemp(prefix="gkb-trigger-"))
+        log_path = tmp / "trigger_log.jsonl"
+        engine = TriggerEngine(
+            search=tools.search,
+            probe=probe,
+            gate=SessionGate(body.k if body.k is not None else cfg.triggers.autonomous_limit),
+            shadow=body.shadow,
+            log=TriggerLog(log_path if body.log else None),
+            session="holdout",
+        )
+
+        text = str(body.text or "")
+        if body.hook == "H1":
+            outcome = await engine.on_plan(text)
+        elif body.hook == "H2":
+            outcome = await engine.on_stuck(str(body.error or text), text)
+        elif body.hook == "H0":
+            outcome = await engine.on_named(text)
+        elif body.hook == "H3":
+            outcome = await engine.on_context(text)
+        else:
+            raise HTTPException(status_code=400, detail=f"没有这个钩子: {body.hook}")
+
+        rows = TriggerLog.read(log_path) if body.log else []
+        return {
+            **outcome.as_dict(),
+            "probe_size": probe.size,
+            "shadow": engine.shadow,
+            "session": engine.session,
+            "log_lines": len(rows),
+            "log_tail": rows[-1] if rows else None,
+            "log_summary": summarize(rows),
+        }
 
     @router.get("/state")
     async def state(request: Request):
