@@ -265,3 +265,30 @@
   S10 别名护栏、S13 凭证衰减。
 - **规则预算提醒**：S10 与 S12 各占一族，**不能同周期做**；S9/S11 不加规则（+0）。
 - **不采纳**：三路召回 + RRF、可学习召回、12 张表语义层、接入 Agent Mesh、现在对齐 Ossie 词汇。
+
+## 26. lightrag-hku 1.5.8 新增两道启动硬闸门：升级要另开票，不跟着补丁版本走
+
+- **状态**：已知边界（2026-12-03 撞到，CI #31 红）。当前处置：`pyproject.toml` 钉死
+  `lightrag-hku[api]>=1.5.6,<1.5.8`，保住绿线，适配另开票。
+- **现象**：CI #31（`2b2e4f7`）py3.12 红、py3.10 绿。原因是同一条 pin 在两个 Python 上解析到
+  不同版本——1.5.8 的 `requires_python >=3.11`，所以 py3.10 退回 1.5.7，py3.12 拿到 1.5.8。
+  3.12 上是 18 条连锁红，头一条是：
+  `tests/test_rag_guard.py::test_single_instance_reads_its_own_chunks` →
+  `lightrag.exceptions.VectorStorageEmptyError: The chunks vector storage ('chunks') holds no
+  vectors, but the text chunk storage is not empty.`
+  其后全部变成 `SharedNamespaceBackingConflictError: storage namespace [full_docs] is held by a
+  LIVE storage backed by ...`。
+- **初判**（未读 1.5.8 源码，只读报错原文）：上游新增了两个启动期保护：
+  ①向量索引与源不匹配就拒绝服务（`VectorStorageEmptyError`；上游给的出路是
+  `lightrag-rebuild-vdb` / `lightrag-clear-storage`）；
+  ②同一进程同一 namespace 不能挂两个不同 working_dir 的实体（正是我们 `_isolate_shared_kv`
+  在防的那件事，但上游现在直接硬拒）。
+  → **这两条方向上是好事**（都是「不靠默认、靠可验证」），所以不排斥升级，但要带着考卷升。
+- **适配要点**：
+  1. `tests/test_rag_guard.py` 的夹具故意只写 `kv_store_text_chunks.json`、不写 `vdb_chunks.json`；
+     1.5.8 下需要给每个 chunk 配一条 mock 向量（dim=8），否则启动就拒。
+  2. 同一个测试文件里，第一条失败后 namespace 没被释放，导致后面 17 条全红——
+     **测试卫生本身有缺陷**（应当在 `finally` 里 `_clear_shared_namespaces()`），要一并修。
+  3. 要看 `graphkb/rag.py` 在 `reset_rag` / `erase` 路径上要不要捕获这两个新异常并翻成
+     `degraded` 原因（现在只有一个 `degraded` 总阀）。
+- **判据**：升级那一轮要同时改 pin、加回归用例、跑全量 observe + preflight，不能只把 CI 弄绿。

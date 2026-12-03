@@ -18,7 +18,12 @@ classifiers = [
 dependencies = [
     # 图引擎：约束 1 要求复用 LightRAG。[api] extra 带来它的解析层
     # （lightrag.parser.legacy.extract_text）与 server 依赖。
-    "lightrag-hku[api]>=1.5.6,<1.6",  # 1.5.7 已验证（doc_status 底层接口）；1.6 若再动，先让 CI 说话
+    # 1.5.7 已验证（doc_status 底层接口）；1.5.8 新增两道启动硬闸门
+    # （SharedNamespaceBackingConflictError / VectorStorageEmptyError），
+    # 会打穿 tests/test_rag_guard.py 里「故意只写 text_chunks 不写向量」的夹具，
+    # 2026-12-03 CI #31（py3.12 装到 1.5.8，py3.10 因 requires_python>=3.11 退回 1.5.7）
+    # 因此红。先铉住上界保住绿线，适配另开一张票（backlog 26）。
+    "lightrag-hku[api]>=1.5.6,<1.5.8",
     "httpx",
     "python-dotenv",
     # server 自己直接 import 的东西，不靠上游 extra 的副作用：
