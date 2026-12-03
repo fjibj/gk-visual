@@ -65,6 +65,7 @@ cp .env.example .env      # .env 已被 .gitignore 排除，密钥不会入库
 | `GKB_TRIGGER_K` | `5` | 会话内自动查询上限（调度上限，不是判据） |
 | `GKB_TRIGGER_SHADOW` | `false` | **影子模式**：照算、照记，但不把结果交给调用方（S11） |
 | `GKB_TRIGGER_LOG` | 空 | 触发决策日志路径（JSONL，空 = 不落盘）（S11） |
+| `GKB_WRITE_POLICY` | `enforce` | 写入口治理开关：`enforce` 六条生效 / `off` 逃生门（S12） |
 
 后三个是「防爆炸上限」，不是调优旋钮：改它们不改变命中判据本身（锚点 / 答案引用 / 最短路），只改变允许多宽。判据的来历与五轮演进见 [`idsd/notes/retrieval-hit-and-highlight-encoding-log.md`](<idsd/notes/retrieval-hit-and-highlight-encoding-log.md>)。
 
@@ -164,10 +165,11 @@ graphkb/
   query.py       # 检索 + 命中分层（锚点 / 答案引用 / 最短路）-> trace
   render.py      # 把 trace 渲染成 CLI 可读的透明窗
   server.py      # FastAPI：/api/graph /api/query /api/documents /api/entities ... + 静态托管
-  testing.py     # 判卷机端点（仅 GKB_TEST_MODE=1）：reset / memory_search / state
+  testing.py     # 判卷机端点（仅 GKB_TEST_MODE=1）：reset / memory_search / check_answerable / trigger / write_policy / state
   memory_api.py  # Agent 记忆面逻辑：search / expand / ingest / ingest_status + Inline&Spill + 按层分配预算 + 按图规模自适应（不 import mcp，可离线测）
   mcp_server.py  # MCP 适配器（stdio）：把 memory_api 挂成工具；日志走 stderr，stdout 只过 JSON-RPC
   triggers.py    # M5 触发器：三钩子 + H0 兜底 + 会话总闸 + 实体探针（不 import mcp，可离线测）
+  write_policy.py # S12 写入治理：四类记忆边界 + 六条确定性判定 + 账本（memory_ledger*.json）
 frontend/
   src/main.ts    # Cytoscape 图 + 检索高亮 + 编辑面板（无框架，原生 TS）
   src/api.ts     # 后端契约类型
@@ -205,11 +207,12 @@ data/            # 库本体（gitignore）
 
 ## 10. Agent 记忆面（MCP，已实现）
 
-同一个 core，两个面：`server.py`（HTTP，人用）与 `mcp_server.py`（stdio，Agent 用）。MCP 这面把四个工具挂出来：
+同一个 core，两个面：`server.py`（HTTP，人用）与 `mcp_server.py`（stdio，Agent 用）。MCP 这面把五个工具挂出来：
 
 | 工具 | 用途 |
 | --- | --- |
-| `memory.search` | 检索：锚点取 `context.query`、证据取 `context.task`，回 `answer_context`（唯一建议注入的）+ `spill_refs`（溢出可取回）+ `hits`/`trace`（只供审计）+ `degraded`/`reason` || `memory.expand` | 把 `spill_refs` 里的引用取回原文（`entity:张三` / `relation:A->B` / `chunk:c1`） || `memory.ingest` | 写入：默认异步，回 `job_id`（一次抽取约 28s，不能堵住 agent） |
+| `memory.search` | 检索：锚点取 `context.query`、证据取 `context.task`，回 `answer_context`（唯一建议注入的）+ `spill_refs`（溢出可取回）+ `hits`/`trace`（只供审计）+ `degraded`/`reason` || `memory.expand` | 把 `spill_refs` 里的引用取回原文（`entity:张三` / `relation:A->B` / `chunk:c1`） || `memory.ingest` | 写入：默认异步，回 `job_id`（一次抽取约 28s，不能堵住 agent）；S12 起带 `memory_class` / `task_scoped` / `supersedes` / `invalidates`，回包 `action` 告诉你写没写 |
+| `memory.check_answerable` | 先问「这个库答不答得了」（只读、零 LLM）：说 no 就别再花一次 search |
 | `memory.ingest_status` | 查写入进度（`queued\|running\|done\|error\|unknown`）；**跨进程可查**：本进程没这张票时，状态以落盘票据 + 库上 `doc_status` 为准 |
 
 启动（scope 在启动时绑定，工具参数里没有团队/群/域）：
@@ -294,6 +297,32 @@ python -m graphkb.cli trigger-log data/trigger_log.jsonl   # 按 hook 出计数
 `GKB_TRIGGER_SHADOW=true` 时查询照发、事件照记，但 `TriggerOutcome.result` 交 `None`——调用方拿不到上下文，也就不会注入。日志里 `shadow=true` 与普通触发可区分，`would_inject` 数的就是「影子下本来会注入」的那几次。**影子不是免费**：它真发查询，所以照扣总闸的格。
 
 > 这一片只负责让样本存在。**不做任何自动判断**（不因为命中率低就自动关 H3，不自动改 K）——那是有人看过样本之后的事。
+
+### 写入治理与记忆四类边界（S12）
+
+`memory.ingest` 原来照单全收。现在写之前判一次，全部**确定性**、零 LLM、可复算：
+
+| 规则 | 行为 | 判据从哪来 |
+|---|---|---|
+| R1 分类落位 | `memory_class` 四类之一（`fact`/`repo`/`preference`/`procedure`），未声明按 `fact` 落位并告警 | 调用方声明 |
+| R2 等价不改 | 归一（NFKC + 空白折叠 + 中文间空格删除 + 去句末标点）后签同名、同类型、同范围 → 跳过，不产生第二篇文档 | 文本本身 |
+| R3 细化则取代 | `supersedes=<标题或 doc_id>` → 新的落库、旧的出图，账本记 `superseded_by` | 调用方声明 |
+| R4 失效则删除 | `invalidates=<标题或 doc_id>` → 只删那一条，不写新内容 | 调用方声明 |
+| R5 一次性不入库 | `task_scoped=true` → 不写、账本不动 | 调用方声明 |
+| R6 不清先问 | 没有标题/`stable_id` → 不写，回一个问题 | 请求本身 |
+
+判定顺序固定：**R5 → R6 → R4 → R3 → R2 → R1（落位） → 写入**。最便宜、最明确的先判；显式指令（取代/失效）压过隐式去重（等价）。
+
+```bash
+python -m graphkb.cli ledger                   # 读回账本：按类型/状态计数
+python -m graphkb.cli ledger --status superseded
+```
+
+四类边界与共享范围是**两个正交字段**：`memory_class`（这条记忆是什么性质）× `scope`（发给谁看，缺省「个人」）。账本 `working_dir/memory_ledger*.json` 与 job 票据同样的 workspace 分桶方式，可人工阅读、可手工修正；坏文件按空表处理，写盘失败只告警（治理是辅助，不能拦住业务写入）。
+
+> **为什么不靠模型判**：「等价」「细化」「过时」交给模型判断，同一个请求两次可能得到两个结论，可复算就没了。所以系统只执行**调用方说清楚的意图**，不猜。「张三在字节」与「张三就职于字节」这类叫法差异**明确规定不判**，那属于别名层（S10）。
+>
+> 已知边界：判断发生在写入之前，「账本不互相覆盖」由进程内锁保证，但**去重不保证绝对唯一**——两个几乎同时抵达的等价写入可能都过闸。
 
 ## 12. 安全注意
 

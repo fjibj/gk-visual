@@ -25,7 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .config import Config, RetrievalConfig
-from .documents import slugify, upsert_document
+from .documents import delete_document, slugify, upsert_document
 from .provenance import (
     NON_CHUNK_REFS,
     ORIGIN_EXTRACTED,
@@ -36,6 +36,14 @@ from .provenance import (
     for_relations,
 )
 from .query import _literal_names, query
+from .write_policy import (
+    Ledger,
+    Verdict,
+    WriteRequest,
+    build_record,
+    judge,
+    ledger_file,
+)
 
 try:  # 只是为把 LightRAG 的多段描述拆开显示；拿不到就按约定值兜底
     from lightrag.utils import GRAPH_FIELD_SEP
@@ -475,6 +483,25 @@ def _trim_job_records(records: dict[str, dict]) -> None:
         records.pop(oldest, None)
 
 
+_LEDGER_LOCKS: dict[tuple[int, str], asyncio.Lock] = {}
+
+
+def _ledger_lock(path: Path) -> asyncio.Lock:
+    """账本读改写的串行化（进程内）。
+
+    与 `documents._write_lock` 同一个分桶思路：不同库/不同事件循环各拿各的锁。
+    注意它只保证**账本不被互相覆盖**，不保证去重绝对唯一——判断发生在写入之前，
+    两个几乎同时抵达的等价写入可能都过闸（已在 S12 intent 里写明是已知边界）。
+    """
+    loop = asyncio.get_running_loop()
+    key = (id(loop), str(path))
+    lock = _LEDGER_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _LEDGER_LOCKS[key] = lock
+    return lock
+
+
 def _entity_text(name: str, node: dict) -> str:
     etype = node.get("entity_type") or node.get("type") or ""
     head = name + (f"（{etype}）" if etype else "")
@@ -529,6 +556,8 @@ class MemoryTools:
         self.rag = rag
         self._jobs: dict[str, Job] = {}
         self._jobs_path = _jobs_file(cfg)  # 跨进程可查的票据（只到 job_id → doc_id）
+        self._ledger_path = ledger_file(cfg)  # S12 写入账本：类型/范围/签名/状态
+        self._ledger = Ledger(self._ledger_path)
         self._tasks: set[asyncio.Task] = set()
         self._graph_nodes: int | None = None  # 图规模缓存（自适应预算用），写侧完成后失效
         self._node_names: list[str] | None = None  # 实体名缓存（answerable 用），同上失效
@@ -954,12 +983,22 @@ class MemoryTools:
         stable_id: str | None = None,
         origin: str = "extracted",
         wait: bool = False,
+        memory_class: str | None = None,
+        task_scoped: bool = False,
+        supersedes: str | None = None,
+        invalidates: str | None = None,
     ) -> dict:
         """写入记忆：默认异步（回 job_id 就走），`wait=True` 等到写完再回。
 
         设计文档里写的是 `async: true/false`——`async` 是 Python 关键字，当不了参数名，
         所以这里叫 `wait`，语义等价（`async: false` == `wait: true`）。
         实测一次抽取约 28s，异步优先是必须的。
+
+        S12 的四个参数把「写入意图」说清楚（判定全部确定性，见 `write_policy.judge`）：
+        - `memory_class` 四类之一：fact / repo / preference / procedure
+        - `task_scoped`  一次性任务指令 → 不入库
+        - `supersedes`   这条内容取代哪一条（标题或 doc_id）→ 旧的出图
+        - `invalidates`  只让哪一条失效（不写新内容）
         """
         if source not in INGEST_SOURCES:
             raise ValueError(f"source 只能是 {sorted(INGEST_SOURCES)}，收到 {source!r}")
@@ -967,9 +1006,26 @@ class MemoryTools:
             raise ValueError("content 不能为空（空文档会白跑一次 LLM 抽取）")
 
         raw_title = (title or stable_id or "").strip()
+        request = WriteRequest(
+            content=str(content),
+            title=raw_title,
+            source=source,
+            origin=str(origin or "extracted"),
+            memory_class=memory_class,
+            task_scoped=bool(task_scoped),
+            supersedes=str(supersedes or ""),
+            invalidates=str(invalidates or ""),
+        )
+        # 判一次：全部查表，同一个请求必得同一个结论（除非账本变了）
+        verdict = judge(request, self._ledger, scope=self.cfg.workspace, mode=self.cfg.write_policy.mode)
+
+        if verdict.action in ("skip", "ask", "invalidate"):
+            return await self._policy_outcome(verdict, request)
+
         job_id = f"job-{uuid.uuid4().hex[:12]}"
-        doc_title = raw_title or f"{source}-{job_id[-8:]}"
-        job = Job(job_id=job_id, doc_id=slugify(doc_title), origin=str(origin or "extracted"))
+        doc_title = raw_title
+        job = Job(job_id=job_id, doc_id=slugify(doc_title), origin=request.origin)
+        job.warnings.extend(verdict.warnings)
         if job.origin != "extracted":
             job.warnings.append(
                 f"origin={job.origin} 是「这段记忆从哪来」的文档级标签，当前只回显不落库；"
@@ -979,13 +1035,67 @@ class MemoryTools:
         self._remember(job, title=doc_title)  # 先落票据再干活：进程被杀也还知道这张票指向哪篇文档
 
         if wait:
-            await self._run(job, doc_title, content)
-            return job.as_dict()
+            await self._run(job, doc_title, request.content, request=request, verdict=verdict)
+            return self._with_policy(job, verdict)
 
-        task = asyncio.create_task(self._run(job, doc_title, content))
+        task = asyncio.create_task(
+            self._run(job, doc_title, request.content, request=request, verdict=verdict)
+        )
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
-        return job.as_dict()
+        return self._with_policy(job, verdict)
+
+    # ---- S12 写入治理 ----
+
+    def _with_policy(self, job: Job, verdict: Verdict) -> dict:
+        """写入路径的回包：票据字段 + 判定结果（两份 warning 分开，不互相覆盖）。"""
+        out = job.as_dict()
+        out.update(verdict.as_dict())
+        out["warnings"] = list(job.warnings)
+        out["policy"] = {
+            "rule": verdict.rule,
+            "reason": verdict.reason,
+            "warnings": list(verdict.warnings),
+            "mode": verdict.mode,
+            "targets": list(verdict.targets),
+        }
+        return out
+
+    async def _policy_outcome(self, verdict: Verdict, request: WriteRequest) -> dict:
+        """不写入的三种结果（skip / ask / invalidate）：回包形状与 job 保持同构，
+        调用方不用为「没写」写一套分支。"""
+        status = {"skip": "skipped", "ask": "needs_confirmation", "invalidate": "invalidated"}[
+            verdict.action
+        ]
+        out = {
+            "job_id": None,
+            "doc_id": "",
+            "origin": request.origin,
+            "status": status,
+            "progress": verdict.reason,
+            "error": None,
+            "result": None,
+            "warnings": list(verdict.warnings),
+            "version": API_VERSION,
+        }
+        out.update(verdict.as_dict())
+        out["warnings"] = list(verdict.warnings)
+
+        if verdict.action == "invalidate" and verdict.targets:
+            deleted: list[str] = []
+            for doc_id in verdict.targets:
+                try:
+                    await delete_document(self.rag, doc_id)
+                except Exception as exc:  # noqa: BLE001 — 删不掉要如实说
+                    out["warnings"].append(f"R4 删除 {doc_id} 失败：{type(exc).__name__}: {exc}")
+                    continue
+                async with _ledger_lock(self._ledger_path):
+                    self._ledger.mark(doc_id, "invalidated")
+                deleted.append(doc_id)
+            self._graph_nodes = None
+            self._node_names = None
+            out["deleted"] = deleted
+        return out
 
     async def ingest_status(self, job_id: str) -> dict:
         """查写入进度。两级来源：本进程票据 > 落盘票据 + LightRAG 的 `doc_status`。
@@ -1110,10 +1220,53 @@ class MemoryTools:
                     self._jobs.pop(old.job_id, None)
                     break
 
-    async def _run(self, job: Job, title: str, content: str) -> None:
+    async def _record_write(
+        self,
+        doc_id: str,
+        title: str,
+        request: WriteRequest,
+        verdict: Verdict,
+        job: Job,
+    ) -> None:
+        """写入成功后登记账本。落盘失败只告警：治理是辅助，不能拦住业务写入。"""
+        if verdict.mode == "off":  # 逃生门：off 时连账都不记（E10）
+            return
+        record = build_record(
+            doc_id=doc_id,
+            title=title,
+            request=request,
+            verdict=verdict,
+            created_at=_now(),
+        )
+        async with _ledger_lock(self._ledger_path):
+            ok = self._ledger.commit(record)
+        if not ok:
+            job.warnings.append(
+                "写入账本没能落盘（不影响本次写入，但下次的等价/取代判断会看不到这一条）"
+            )
+
+    async def _run(
+        self,
+        job: Job,
+        title: str,
+        content: str,
+        *,
+        request: WriteRequest | None = None,
+        verdict: Verdict | None = None,
+    ) -> None:
         job.status = "running"
         job.progress = "抽取实体/关系并写图（LightRAG ainsert）"
+        targets = [t for t in (verdict.targets if verdict else []) if t != job.doc_id]
+        if verdict and verdict.action == "supersede" and job.doc_id in verdict.targets:
+            # 取代自己和要写的是同一篇（同标题）：那就是覆盖更新，交给 upsert 的先删后插
+            job.warnings.append("取代目标是同名文档，按覆盖更新处理（先删后插，doc_id 不变）")
         try:
+            # 取代：先把旧的请出图。删不掉就不写新的——两套说法并存正是要治的病
+            for doc_id in targets:
+                await delete_document(self.rag, doc_id)
+                async with _ledger_lock(self._ledger_path):
+                    self._ledger.mark(doc_id, "superseded", superseded_by=job.doc_id)
+
             result = await upsert_document(self.rag, title, content)
             job.result = {
                 "doc_id": result.doc_id,
@@ -1121,6 +1274,8 @@ class MemoryTools:
                 "entity_count": result.entity_count,
                 "relation_count": result.relation_count,
             }
+            if request is not None and verdict is not None:
+                await self._record_write(result.doc_id, title, request, verdict, job)
             self._graph_nodes = None  # 图变了，自适应预算的档位得重算
             self._node_names = None  # 同上：新实体进了图，answerable 的名单也跟着变
             job.status = "done"

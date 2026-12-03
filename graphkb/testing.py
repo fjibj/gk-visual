@@ -26,6 +26,7 @@ from .config import REPO_ROOT
 from .memory_api import MemoryTools
 from .rag import reset_rag
 from .triggers import EntityProbe, SessionGate, TriggerEngine, TriggerLog, summarize
+from .write_policy import Ledger, WriteRequest, judge, ledger_file
 
 logger = logging.getLogger(__name__)
 
@@ -125,6 +126,16 @@ class TriggerBody(BaseModel):
     log: bool = True
 
 
+class WritePolicyBody(BaseModel):
+    content: str
+    title: str | None = None
+    memory_class: str | None = None
+    task_scoped: bool = False
+    supersedes: str | None = None
+    invalidates: str | None = None
+    commit: bool = False  # True = 把这次判定当成「真写成功了」记进账本（不碰图）
+
+
 # ---- 路由 ----
 
 
@@ -146,6 +157,7 @@ def build_test_router() -> APIRouter:
                 raise HTTPException(status_code=404, detail=f"没有这个夹具: {name}")
 
         app.state.rag = await reset_rag(app.state.rag, cfg, fixture_dir=fixture_dir)
+        # 账本不用另外清：`reset_rag` 里的 `_wipe_dir` 会把 working_dir 整个清空（账本就住在那里）
         nodes = await app.state.rag.chunk_entity_relation_graph.get_all_nodes()
         edges = await app.state.rag.chunk_entity_relation_graph.get_all_edges()
         return {
@@ -269,6 +281,70 @@ def build_test_router() -> APIRouter:
             "log_summary": summarize(rows),
         }
 
+    @router.post("/write_policy")
+    async def write_policy(request: Request, body: WritePolicyBody):
+        """跑一次写入治理判定（S12）——与 `MemoryTools.ingest` 走同一份 `judge()` 与同一本账本。
+
+        **不碰图**：`commit=true` 只把「这次写成功了」记进账本，让下一次调用能命中
+        等价/取代。这样六条规则可以全离线验（零 LLM），不必为了测去重真跑一次抽取。
+        """
+        cfg = request.app.state.cfg
+        ledger = Ledger(ledger_file(cfg))
+        req = WriteRequest(
+            content=str(body.content or ""),
+            title=str(body.title or ""),
+            source="note",
+            origin="extracted",
+            memory_class=body.memory_class,
+            task_scoped=bool(body.task_scoped),
+            supersedes=str(body.supersedes or ""),
+            invalidates=str(body.invalidates or ""),
+        )
+        try:
+            verdict = judge(req, ledger, scope=cfg.workspace, mode=cfg.write_policy.mode)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        committed: list[str] = []
+        if body.commit and verdict.action in ("write", "supersede"):
+            from .documents import slugify
+
+            doc_id = slugify(req.title)
+            ledger.commit(
+                {
+                    "doc_id": doc_id,
+                    "title": req.title,
+                    "memory_class": verdict.memory_class,
+                    "scope": verdict.scope,
+                    "signature": verdict.signature,
+                    "source": req.source,
+                    "origin": req.origin,
+                    "status": "active",
+                    "superseded_by": "",
+                    "created_at": "holdout",
+                }
+            )
+            committed.append(doc_id)
+            # 与 `MemoryTools._run` 一致：取代成立就把旧条目翻成 superseded
+            # （真写入时旧文档同时从图里删掉；这里不碰图，只动账本）
+            for target in verdict.targets:
+                if target != doc_id:
+                    ledger.mark(target, "superseded", superseded_by=doc_id)
+        elif body.commit and verdict.action == "invalidate":
+            for doc_id in verdict.targets:
+                ledger.mark(doc_id, "invalidated")
+                committed.append(doc_id)
+
+        rows = ledger.records()
+        return {
+            "verdict": verdict.as_dict(),
+            "would_delete": list(verdict.targets),
+            "committed": committed,
+            "ledger_lines": len(rows),
+            "ledger_status": {str(r.get("doc_id")): str(r.get("status") or "active") for r in rows},
+            "ledger_classes": {str(r.get("doc_id")): str(r.get("memory_class") or "") for r in rows},
+            "policy_mode": cfg.write_policy.mode,
+        }
     @router.get("/state")
     async def state(request: Request):
         """当前库规模（场景里用来断言「重置真的清空了」）。"""

@@ -94,11 +94,23 @@ class TriggerConfig:
 
 
 @dataclass
+class WritePolicyConfig:
+    """写入口治理（S12）。
+
+    `mode` 只有两个值：`enforce`（默认，六条都生效）与 `off`（逃生门，行为退回从前）。
+    它不参与任何检索判断，只决定「写不写、写的时候把旧的怎么办」。
+    """
+
+    mode: str = "enforce"  # enforce | off
+
+
+@dataclass
 class Config:
     llm: LLMConfig = field(default_factory=LLMConfig)
     embedding: EmbeddingConfig = field(default_factory=EmbeddingConfig)
     retrieval: RetrievalConfig = field(default_factory=RetrievalConfig)
     triggers: TriggerConfig = field(default_factory=TriggerConfig)
+    write_policy: WritePolicyConfig = field(default_factory=WritePolicyConfig)
     working_dir: str = field(default_factory=lambda: resolve_dir("./data"))
     language: str = "Chinese"
     workspace: str = ""
@@ -135,6 +147,7 @@ def load_config() -> Config:
             shadow=_bool(_env("GKB_TRIGGER_SHADOW", "false")),
             log_path=_env("GKB_TRIGGER_LOG", ""),
         ),
+        write_policy=WritePolicyConfig(mode=_env("GKB_WRITE_POLICY", "enforce").strip().lower()),
         working_dir=resolve_dir(_env("GKB_WORKING_DIR", "./data")),
         language=_env("GKB_LANGUAGE", "Chinese"),
         workspace=_env("GKB_WORKSPACE", ""),

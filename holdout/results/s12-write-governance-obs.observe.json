@@ -1,0 +1,193 @@
+{
+  "version": "s12-write-governance-obs",
+  "mode": "OBSERVE",
+  "observe": true,
+  "total": 3,
+  "passed": 3,
+  "failed": 0,
+  "would_fail": 0,
+  "manual": 0,
+  "baseline": {
+    "test": true,
+    "typecheck": true
+  },
+  "affected": null,
+  "scenarios": [
+    {
+      "name": "s12-supersede-and-invalidate",
+      "category": "success",
+      "status": "PASS",
+      "checks": [
+        {
+          "name": "先写一条在册的记忆",
+          "pass": true,
+          "detail": "POST /api/_test/write_policy → 200"
+        },
+        {
+          "name": "细化则取代：旧条目出图并记 superseded",
+          "pass": true,
+          "detail": "POST /api/_test/write_policy → 200"
+        },
+        {
+          "name": "账本记得是谁取代了谁",
+          "pass": true,
+          "detail": "POST /api/_test/write_policy → 200"
+        },
+        {
+          "name": "失效则删除：只点名删一条，不写新内容",
+          "pass": true,
+          "detail": "POST /api/_test/write_policy → 200"
+        },
+        {
+          "name": "点名的条目不在册：空操作，但不编造一次删除",
+          "pass": true,
+          "detail": "POST /api/_test/write_policy → 200"
+        }
+      ]
+    },
+    {
+      "name": "s12-write-policy-dedupes",
+      "category": "success",
+      "status": "PASS",
+      "checks": [
+        {
+          "name": "第一次写入：分类落位并进账",
+          "pass": true,
+          "detail": "POST /api/_test/write_policy → 200"
+        },
+        {
+          "name": "等价再写：跳过，不产生第二篇",
+          "pass": true,
+          "detail": "POST /api/_test/write_policy → 200"
+        },
+        {
+          "name": "同样的内容换成过程类：是另一条记忆，能进",
+          "pass": true,
+          "detail": "POST /api/_test/write_policy → 200"
+        },
+        {
+          "name": "一次性任务指令不入库",
+          "pass": true,
+          "detail": "POST /api/_test/write_policy → 200"
+        },
+        {
+          "name": "重置会连账本一起清（working_dir 整个被清空）",
+          "pass": true,
+          "detail": "POST /api/_test/reset → 200"
+        },
+        {
+          "name": "重置后同样的内容能重新进（证明上个场景的等价判断没串过来）",
+          "pass": true,
+          "detail": "POST /api/_test/write_policy → 200"
+        }
+      ]
+    },
+    {
+      "name": "s12-write-policy-guards",
+      "category": "boundary",
+      "status": "PASS",
+      "checks": [
+        {
+          "name": "认不出是谁就不写，先回一个问题",
+          "pass": true,
+          "detail": "POST /api/_test/write_policy → 200"
+        },
+        {
+          "name": "判定顺序：一次性压过失效，账本一点都不碰",
+          "pass": true,
+          "detail": "POST /api/_test/write_policy → 200"
+        },
+        {
+          "name": "一次性且没标题：报 R5 不报 R6（便宜的规则先判）",
+          "pass": true,
+          "detail": "POST /api/_test/write_policy → 200"
+        },
+        {
+          "name": "取代目标不在册：退回普通写入，并说明取代没成立",
+          "pass": true,
+          "detail": "POST /api/_test/write_policy → 200"
+        },
+        {
+          "name": "词表外的分类：拒绝，不猜一个最像的",
+          "pass": true,
+          "detail": "POST /api/_test/write_policy → 400"
+        },
+        {
+          "name": "没声明分类：按 fact 落位，但要告警",
+          "pass": true,
+          "detail": "POST /api/_test/write_policy → 200"
+        }
+      ]
+    }
+  ],
+  "properties": [
+    {
+      "id": "PROP-01",
+      "name": "trace-determinism",
+      "invariant": "同一（问题, 证据文本, 图版本）必产生同一分层 trace（锚点/引用点/路径集合相同）",
+      "runs": 12,
+      "passed_runs": 0,
+      "failed_at_run": 0,
+      "seed": "s12-write-governance-obs::trace-determinism:0",
+      "status": "FAIL",
+      "failed_check": "steps: 第一次检索并记下 trace_hash",
+      "detail": "status: expected 200, got 502; body={\"detail\":\"上游不可用（ConnectError）: All connection attempts failed\"}",
+      "counterexample": {
+        "question": "张三在哪工作",
+        "evidence": "李雷毕业于南京大学"
+      },
+      "shrunk_variables": [],
+      "judge_issue": true,
+      "elapsed_ms": 21563
+    },
+    {
+      "id": "PROP-02",
+      "name": "budget-conservation",
+      "invariant": "任意问题、任意 max_context_tokens 下，answer_context 的 token 数都不超过预算",
+      "runs": 15,
+      "passed_runs": 0,
+      "failed_at_run": 0,
+      "seed": "s12-write-governance-obs::budget-conservation:0",
+      "status": "FAIL",
+      "failed_check": "steps: 按预算检索",
+      "detail": "status: expected 200, got 502; body={\"detail\":\"上游不可用（ConnectError）: All connection attempts failed\"}",
+      "counterexample": {
+        "budget": 80,
+        "question": "张三在哪工作",
+        "evidence": "张三在北京的云栈科技负责订单系统"
+      },
+      "shrunk_variables": [
+        "budget",
+        "question",
+        "evidence"
+      ],
+      "judge_issue": true,
+      "elapsed_ms": 107473
+    },
+    {
+      "id": "PROP-03",
+      "name": "trace-evidence-closure",
+      "invariant": "trace 中被引用的每个实体都存在于当前图中（没有悬空引用 / 孤儿节点）",
+      "runs": 12,
+      "passed_runs": 0,
+      "failed_at_run": 0,
+      "seed": "s12-write-governance-obs::trace-evidence-closure:0",
+      "status": "FAIL",
+      "failed_check": "steps: 检索并数悬空引用",
+      "detail": "status: expected 200, got 502; body={\"detail\":\"上游不可用（ConnectError）: All connection attempts failed\"}",
+      "counterexample": {
+        "question": "张三在哪工作",
+        "evidence": "云栈科技在成都设有研发分部"
+      },
+      "shrunk_variables": [],
+      "judge_issue": true,
+      "elapsed_ms": 21482
+    }
+  ],
+  "timestamp": 1796308059,
+  "property_summary": {
+    "total": 3,
+    "passed": 0,
+    "failed": 3
+  }
+}

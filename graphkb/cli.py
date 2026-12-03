@@ -16,6 +16,7 @@ from .query import query
 from .rag import init_rag
 from .render import render
 from .triggers import EntityProbe, SessionGate, TriggerEngine, TriggerLog, summarize
+from .write_policy import Ledger, ledger_file
 
 
 async def _doctor() -> int:
@@ -147,6 +148,36 @@ def _trigger_log(path: str) -> int:
     return 0
 
 
+def _ledger(path: str, status: str) -> int:
+    """读回写入账本（S12）。不读模型、不连图——只算账。"""
+    cfg = load_config()
+    target = path or str(ledger_file(cfg))
+    records = Ledger(target).records()
+    if status:
+        records = [r for r in records if str(r.get("status") or "active") == status]
+    by_class: dict[str, int] = {}
+    by_status: dict[str, int] = {}
+    for rec in records:
+        by_class[str(rec.get("memory_class") or "?")] = by_class.get(str(rec.get("memory_class") or "?"), 0) + 1
+        st = str(rec.get("status") or "active")
+        by_status[st] = by_status.get(st, 0) + 1
+    print(
+        json.dumps(
+            {
+                "path": str(target),
+                "records": len(records),
+                "by_class": by_class,
+                "by_status": by_status,
+                "mode": cfg.write_policy.mode,
+                "items": records,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
 def _serve(host: str, port: int, reload: bool) -> int:
     """起 Web UI（后端 + 前端静态页）。前端需先 `npm run build`（见 README）。"""
     import uvicorn
@@ -189,6 +220,10 @@ def main() -> None:
     p_tlog = sub.add_parser("trigger-log", help="读回触发决策日志并出计数（S11 影子样本）")
     p_tlog.add_argument("path", nargs="?", default="", help="日志路径（默认读 GKB_TRIGGER_LOG）")
 
+    p_ledger = sub.add_parser("ledger", help="读回写入账本并出分类/状态计数（S12）")
+    p_ledger.add_argument("path", nargs="?", default="", help="账本路径（默认 working_dir 下那份）")
+    p_ledger.add_argument("--status", default="", help="只看某个状态：active / superseded / invalidated")
+
     args = parser.parse_args()
     load_repo_dotenv()
 
@@ -208,6 +243,8 @@ def main() -> None:
         )
     if args.cmd == "trigger-log":
         raise SystemExit(_trigger_log(args.path))
+    if args.cmd == "ledger":
+        raise SystemExit(_ledger(args.path, args.status))
     parser.print_help()
 
 

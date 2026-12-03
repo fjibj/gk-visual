@@ -4,7 +4,7 @@
 workflow:
   type: planned-build
   project: graph-knowledge-base
-  current_slice: slice-11-trigger-decision-log
+  current_slice: slice-12-write-governance
   status: in_progress
 
 slices:
@@ -53,42 +53,47 @@ slices:
     status: in_progress
     note: 2026-12-03 实现：TriggerLog JSONL 落盘 + shadow + summarize + cli trigger-log + /api/_test/trigger；pytest 229 passed；holdout s11 6/6 全绿（零 LLM）。影子「照算」半边待上游。见 idsd/checkpoints/slice-11-trigger-decision-log-v1.md
     depends_on: [slice-1-doc-to-graph]
+  - id: slice-12-write-governance
+    name: 记忆四类边界 + 写入治理六条（规则预算 +1）
+    status: in_progress
+    note: 2026-12-03 实现：write_policy.py（judge/账本/签名）+ ingest 四个声明参数 + cli ledger + /api/_test/write_policy；pytest 260 passed；holdout s12 3 场景 17/17 全绿（零 LLM）。见 idsd/checkpoints/slice-12-write-governance-v1.md
+    depends_on: [slice-1-doc-to-graph, slice-11-trigger-decision-log]
 
 steps:
   - id: 1
     name: 编写 Intent
     status: completed
-    artifact: idsd/intents/slice-11-trigger-decision-log/intent.md
-    note: 2026-12-03 立项（来源：分诊采纳项 #4，影子模式 + 过程记忆）
+    artifact: idsd/intents/slice-12-write-governance/intent.md
+    note: 2026-12-03 立项（分诊采纳项 #2 + #5；用户明示六条，规则预算消费 1 格，S10 后排）
   - id: 2
     name: 编写 Expectations
     status: completed
-    artifact: idsd/intents/slice-11-trigger-decision-log/expectations.md
-    note: E1–E8，E8（真栈影子）因上游不可用标 pending
+    artifact: idsd/intents/slice-12-write-governance/expectations.md
+    note: E1–E12，E12（真栈去重）因上游不可用标 pending
   - id: 3
     name: 组装 Context
     status: completed
-    note: 未单独组装 context-bundle——背景（K/扫描窗口都是拍的、事件只在内存）已写进 intent §背景
+    note: 未单独组装 context-bundle——背景（照单全收的三个后果）已写进 intent §背景
   - id: 4
     name: 规划实现路径
     status: completed
-    note: 改动面：triggers.TriggerLog/summarize/shadow + config.TriggerConfig 两个开关 + cli trigger-log + testing 端点 + tests/test_triggers.py + holdout s11-*
+    note: 改动面：write_policy.py + config.WritePolicyConfig + memory_api.ingest 四个参数 + cli ledger + testing 端点 + tests/test_write_policy.py + holdout s12-*
   - id: 5
     name: 逐切片构建
     status: completed
-    note: 2026-12-03 落地；关键取舍：日志失败只 warning（日志不在关键路径）、hit_rate 分母只算真查询、影子照扣总闸
+    note: 2026-12-03 落地；关键取舍：不靠模型判（判据全部查表）、删不掉旧条目就不写新的、账本写失败只告警
   - id: 6
     name: 运行 Holdout 评估
     status: completed
-    note: s11-trigger-log-obs（--slice=s11）2 场景 6/6 绿，全部零 LLM；真栈影子待上游
+    note: s12-write-governance-obs（--slice=s12）3 场景 17/17 绿，零 LLM；3 条 property 因 /memory_search 需关键词抽取而 502（上游不通）
   - id: 7
     name: 记录检查点
     status: completed
-    artifact: idsd/checkpoints/slice-11-trigger-decision-log-v1.md
+    artifact: idsd/checkpoints/slice-12-write-governance-v1.md
   - id: 8
     name: 用户验收
     status: pending
-    note: 待用户确认影子模式默认关、以及是否现在就接到真 harness（cc-weixin / 最小 runner）
+    note: 待用户确认：agent 面是否强制声明 memory_class、memory_class 要不要进图（现在只落账本）
 
 summary:
   total_steps: 8
@@ -103,7 +108,7 @@ harness:
   source: fjibj/fangjin-skills-factory → idsd-harness
   judge: holdout/evaluate.ts
   legacy_judge: holdout/evaluate.py（S1–S8 历史判据，保留不动）
-  scenarios: 20（17 + S11 的 s11-trigger-log-records-skip / s11-trigger-gate-and-shadow）
+  scenarios: 23（20 + S12 的 s12-write-policy-dedupes / s12-supersede-and-invalidate / s12-write-policy-guards）
   properties: 3（PROP-01 确定性 / PROP-02 预算守恒 / PROP-03 证据闭合）
   invariants: 6（idsd/invariants.json）
   fixtures: kb-small（9 实体 / 12 关系 / 2 文档 / 4 块，由 scripts/make_holdout_fixtures.py 生成）

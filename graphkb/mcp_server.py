@@ -90,6 +90,9 @@ def build_server():
             "说 no 就别再花一次 search了。"
             "memory.expand 把 spill_refs 里的引用取回原文。"
             "memory.ingest 写入：默认异步，回 job_id，用 memory.ingest_status 查进度。"
+            "写入要做四个声明才治得了图：memory_class（fact/repo/preference/procedure）、"
+            "title（认得出是谁才会判等价）、task_scoped（一次性 → 不入库）、"
+            "supersedes/invalidates（改主意就点名叫旧的出图）。回包 action 告诉你做了什么。"
             "scope 在 server 启动时按 workspace 绑定，参数里没有团队/群/域。"
         ),
         lifespan=lifespan,
@@ -158,15 +161,26 @@ def build_server():
         stable_id: str | None = None,
         origin: str = "extracted",
         wait: bool = False,
+        memory_class: str | None = None,
+        task_scoped: bool = False,
+        supersedes: str | None = None,
+        invalidates: str | None = None,
     ) -> dict:
         """写入记忆（默认异步，回 job_id 就走）。
 
-        - source     doc | session | note
-        - content    文本内容（文件解析由调用方或 Web 面上传端点负责）
-        - title      可选标题；同标题 = 同文档（覆盖更新）
-        - stable_id  可选稳定身份，作用同 title
-        - origin     extracted | manual（M4 溯源标签用，现在只记录不生效）
-        - wait       设计文档里的 `async: false`：等写完再返回（`async` 是 Python 关键字）
+        - source        doc | session | note
+        - content       文本内容（文件解析由调用方或 Web 面上传端点负责）
+        - title         标题；同标题 = 同文档（覆盖更新）。**建议总给**：不给时无法等价判断
+        - stable_id     可选稳定身份，作用同 title
+        - origin        extracted | manual（M4 溯源标签用，现在只记录不生效）
+        - wait          设计文档里的 `async: false`：等写完再返回（`async` 是 Python 关键字）
+        - memory_class  四类之一：fact（事实）/ repo（工程）/ preference（偏好）/ procedure（过程）
+        - task_scoped   一次性任务指令 → 不入库（action=skip, rule=R5）
+        - supersedes    这条取代哪一条（标题或 doc_id）→ 旧条目出图并记 superseded
+        - invalidates   只让哪一条失效，不写新内容
+
+        回包里的 `action` 说明做了什么：write / supersede / skip / invalidate / ask。
+        `ask` 表示先问一句（给了 question）：补上 title 再写。
         """
         return await _tools(ctx).ingest(
             source=source,
@@ -175,6 +189,10 @@ def build_server():
             stable_id=stable_id,
             origin=origin,
             wait=wait,
+            memory_class=memory_class,
+            task_scoped=task_scoped,
+            supersedes=supersedes,
+            invalidates=invalidates,
         )
 
     @app.tool(name="memory.ingest_status")

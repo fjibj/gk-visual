@@ -513,7 +513,10 @@ def test_job_tickets_are_workspace_scoped():
 
 def test_ingest_manual_origin_warns_it_is_not_persisted():
     tools, _ = _tools()
-    out = asyncio.run(tools.ingest(source="note", content="手写内容", origin="manual", wait=True))
+    # S12 起写入必须给标题（R6：认不出是谁就先问），这条测的是 origin 标签，标题只是通行证
+    out = asyncio.run(
+        tools.ingest(source="note", content="手写内容", title="手写笔记", origin="manual", wait=True)
+    )
     assert out["origin"] == "manual"
     assert any("文档级" in w for w in out["warnings"]), out["warnings"]
 
